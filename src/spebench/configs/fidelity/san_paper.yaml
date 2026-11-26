@@ -1,0 +1,10 @@
+# @package _global_
+# Follow the SAN paper (Kreuzer et al. 2021):
+#  - unit-norm eigenvectors as returned by the solver
+#  - random eigenvector sign flipping during training (applied per graph here)
+spectral:
+  eigvec_norm: none
+pe:
+  sign_flip: true
+meta:
+  fidelity: san_paper

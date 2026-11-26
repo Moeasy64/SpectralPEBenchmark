@@ -1,0 +1,10 @@
+# @package _global_
+# Reproduce the public SAN implementation (github.com/DevinKreuzer/SAN):
+#  - eigenvectors L2-normalized per node row (data/molecules.py, F.normalize(dim=1))
+#  - no sign flipping: it is computed in train_ZINC_graph_regression.py but never applied
+spectral:
+  eigvec_norm: row
+pe:
+  sign_flip: false
+meta:
+  fidelity: san_code

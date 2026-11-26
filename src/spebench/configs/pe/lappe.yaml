@@ -1,0 +1,8 @@
+# Linear projection of the first k eigenvectors (GT / GraphGPS LapPE)
+name: lappe
+k: ${spectral.k}
+dim: 8
+sign_flip: true
+pretrained: null
+freeze: false
+pretrained_strict: true

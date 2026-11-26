@@ -1,0 +1,19 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+.pytest_cache/
+.ruff_cache/
+.DS_Store
+
+# data, caches and run outputs
+data/
+cache/
+outputs/
+multirun/
+lightning_logs/
+wandb/
+zoo/weights/
+
+# IDE settings
+.idea/

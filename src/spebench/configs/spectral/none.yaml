@@ -1,0 +1,3 @@
+# No spectral preprocessing (use with pe=none)
+name: none
+k: 0

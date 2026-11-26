@@ -1,0 +1,7 @@
+# L = I - D^-1/2 A D^-1/2 (SAN, GT, GraphGPS LapPE)
+name: graph_laplacian
+k: 10
+normalization: sym
+solver: auto
+sparse_threshold: 2000
+eigvec_norm: none

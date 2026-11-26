@@ -1,0 +1,7 @@
+# L = D - A
+name: graph_laplacian
+k: 10
+normalization: comb
+solver: auto
+sparse_threshold: 2000
+eigvec_norm: none

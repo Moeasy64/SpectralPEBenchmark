@@ -1,0 +1,11 @@
+# Model zoo index. Weights live in zoo/weights/ (git-ignored); this file is versioned.
+# Add trained runs with:  spebench zoo add <name> outputs/.../components.pt -d "..."
+san_zinc_original:
+  description: >-
+    Original SAN NodeLPE weights on ZINC from github.com/DevinKreuzer/SAN
+    (configs/ZINC/optimized), converted with `spebench zoo convert-san`.
+    Not published by the authors: must be produced by running the original code. See TODO.md.
+  file: weights/san_zinc_original.pt
+  url: null
+  sha256: null
+  status: todo

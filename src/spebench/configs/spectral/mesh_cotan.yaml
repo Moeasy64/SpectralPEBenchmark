@@ -1,0 +1,7 @@
+# Cotangent Laplace-Beltrami, L phi = lambda M phi, unit-area normalized (Vallet & Levy 2008)
+name: mesh_lbo
+k: 32
+weights: cotan
+normalize_area: true
+dense_threshold: 500
+eigvec_norm: none

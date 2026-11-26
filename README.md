@@ -1,0 +1,1028 @@
+# spectralPEBenchmark (`spebench`)
+
+A modular PyTorch framework for benchmarking **spectral positional encodings (PEs)** for
+graph Transformers, on two families of data:
+
+* **graphs**, the native domain of the architectures in the literature (SAN, SignNet,
+  SPE, GraphGPS, ...), where the spectrum comes from the graph Laplacian;
+* **3D triangle meshes**, where the combinatorial Laplacian ignores geometry and the
+  spectrum must come from a geometry-aware Laplace–Beltrami operator instead.
+
+Every model can be trained on, or run inference on, either domain. Models, PEs,
+datasets and spectral operators are plug-ins: new ones are added without touching the
+core. The first model implemented is **SAN** (Kreuzer et al., 2021).
+
+---
+
+## Contents
+
+1. [Quick start](#1-quick-start)
+2. [Installation](#2-installation)
+3. [Architecture](#3-architecture)
+   1. [The pipeline](#31-the-pipeline)
+   2. [Design principles](#32-design-principles)
+   3. [Repository layout](#33-repository-layout)
+   4. [Registry](#34-registry)
+   5. [Data layer](#35-data-layer)
+   6. [Spectral stage](#36-spectral-stage)
+   7. [PE encoders](#37-pe-encoders)
+   8. [Models](#38-models)
+   9. [Tasks](#39-tasks)
+   10. [Training](#310-training)
+   11. [Checkpoints, metadata and the model zoo](#311-checkpoints-metadata-and-the-model-zoo)
+   12. [Configuration (Hydra)](#312-configuration-hydra)
+4. [SAN in this framework](#4-san-in-this-framework)
+5. [Command reference](#5-command-reference)
+6. [Run outputs](#6-run-outputs)
+7. [Workflows](#7-workflows)
+8. [Extending the framework](#8-extending-the-framework)
+9. [Testing](#9-testing)
+10. [Status and limitations](#10-status-and-limitations)
+
+---
+
+## 1. Quick start
+
+```bash
+uv venv --python 3.12 .venv && source .venv/bin/activate
+uv pip install -e ".[dev]"
+
+pytest                                            # 20 tests, ~2 s, no download
+spebench list                                     # what is available
+spebench train dataset=synthetic trainer.fast_dev_run=true   # smoke test, no download
+spebench train experiment=san_zinc                # SAN on ZINC, reference hyper-parameters
+```
+
+---
+
+## 2. Installation
+
+**Python 3.11–3.13**; the repository pins **3.12** in `.python-version`. Python 3.14 is
+not supported because `hydra-core` 1.3 crashes on its stricter `argparse`.
+
+```bash
+# with uv (recommended)
+uv venv --python 3.12 .venv
+source .venv/bin/activate
+uv pip install -e ".[dev]"
+
+# with plain pip
+python3.12 -m venv .venv && source .venv/bin/activate
+pip install -e ".[dev]"
+```
+
+Optional extras (combine with commas, e.g. `".[dev,mesh,wandb]"`):
+
+| Extra | Installs | Needed for |
+|---|---|---|
+| `dev` | `pytest`, `ruff` | tests and linting |
+| `mesh` | `trimesh`, `robust-laplacian` | `spectral=mesh_robust`, mesh I/O |
+| `wandb` | `wandb` | `logger=wandb` |
+
+**GPU.** On Apple Silicon, the MPS backend is used automatically
+(`trainer.accelerator=auto`). On a CUDA machine, install the `torch` wheel matching your
+CUDA version first (see pytorch.org), then install the package.
+
+Core dependencies: `torch`, `torch_geometric` (data structures, batching, datasets),
+`lightning` (training loop), `torchmetrics`, `hydra-core` + `omegaconf` (configuration
+and CLI), `numpy`, `scipy` (eigensolvers), `pyyaml`.
+
+---
+
+## 3. Architecture
+
+### 3.1 The pipeline
+
+Every run is one point in a grid of independent axes. Each axis is a **Hydra config
+group** backed by a **registry** of Python components:
+
+```
+                      ┌──────────────────────────────────────────────┐
+   dataset=...        │ Dataset builder → DatasetBundle              │  graph | mesh
+                      │   train / val / test splits of PyG Data      │
+                      │   + DatasetInfo (domain, task, input specs)  │
+                      └──────────────────────┬───────────────────────┘
+                                             │ raw samples
+                      ┌──────────────────────▼───────────────────────┐
+   spectral=...       │ SpectralOperator → SpectralData              │  only stage that
+                      │   graph: L = I − D^-½ A D^-½ (sym/rw/comb)   │  knows the domain
+                      │   mesh:  cotangent LBO, L φ = λ M φ          │
+                      │ cached on disk once per (dataset, split, op) │
+                      └──────────────────────┬───────────────────────┘
+                                             │ data.eigvecs [N,k], data.eigvals [N,k], data.mass [N]
+                      ┌──────────────────────▼───────────────────────┐
+   pe=...             │ PE encoder → one vector per node             │  lpe_node, lappe, ...
+                      └──────────────────────┬───────────────────────┘
+                                             │ concat / add with the node embedding
+                      ┌──────────────────────▼───────────────────────┐
+   model=...          │ node/edge encoders → backbone → readout      │  composite(san_transformer)
+                      │ → head                                       │
+                      └──────────────────────┬───────────────────────┘
+                                             │ predictions
+                      ┌──────────────────────▼───────────────────────┐
+   task (from data)   │ Task: loss, metrics, monitored metric        │  graph_regression, ...
+                      └──────────────────────┬───────────────────────┘
+                      ┌──────────────────────▼───────────────────────┐
+   train / trainer    │ Lightning: BenchmarkModule + callbacks       │
+                      │ → best checkpoint → test → components.pt     │
+                      └──────────────────────────────────────────────┘
+```
+
+### 3.2 Design principles
+
+1. **The domain is isolated in the spectral stage.** A graph and a mesh both become the
+   same `SpectralData` (eigenvalues, eigenvectors, optional mass). PE encoders and
+   backbones never import a dataset or check the domain, so every model works on both.
+2. **Meshes get geometry-aware spectra.** The graph Laplacian of a mesh only sees
+   connectivity, and its eigenvectors are distorted by sampling density (Lévy 2006). The
+   `mesh_lbo` operator uses the cotangent Laplace–Beltrami operator and the lumped mass
+   matrix (Vallet & Lévy 2008), solving the generalized problem `L φ = λ M φ`.
+3. **The PE is its own axis, separate from the model.** SAN is the LPE encoder (`pe`) on
+   a full-graph Transformer (`backbone`), not one monolithic class. This lets the
+   benchmark run the grid of PE × backbone × dataset.
+4. **Components are saved and loaded independently.** Node encoder, edge encoder, PE,
+   backbone and head each have their own `state_dict` and metadata. A pretrained PE can be
+   moved to another backbone or dataset, frozen or fine-tuned.
+5. **Weights carry their meaning.** Each component's checkpoint records the
+   configuration that determines what its weights mean, e.g. the spectral operator a PE
+   was trained on. Loading into an incompatible run is refused with an explicit diff.
+6. **Expensive, deterministic work is cached.** Eigendecompositions are computed once
+   per (dataset, split, operator configuration) and reused by every model and run.
+7. **Configuration is the interface.** Everything is selected and overridden from the
+   command line. The full resolved configuration is saved with every run, so any result
+   can be reproduced or re-evaluated.
+
+### 3.3 Repository layout
+
+```
+spectralPEBenchmark/
+├── pyproject.toml                 # package, dependencies, `spebench` entry point
+├── .python-version                # 3.12
+├── README.md                      # this file
+├── TODO.md                        # open work, including the original-SAN reference run
+├── zoo/
+│   ├── zoo.yaml                   # model-zoo index (versioned)
+│   └── weights/                   # zoo weight files (git-ignored)
+├── src/spebench/
+│   ├── registry.py                # @register(kind, name), build(kind, cfg), available()
+│   ├── configs/                   # Hydra config groups (the CLI interface)
+│   │   ├── train.yaml             #   root config: defaults list, paths, train, trainer
+│   │   ├── dataset/               #   zinc, synthetic
+│   │   ├── spectral/              #   graph_sym, graph_comb, mesh_cotan, mesh_robust, none
+│   │   ├── pe/                    #   lpe_node, lappe, none
+│   │   ├── model/                 #   san
+│   │   ├── fidelity/              #   none, san_code, san_paper
+│   │   ├── experiment/            #   san_zinc
+│   │   └── logger/                #   csv, wandb, none
+│   ├── data/
+│   │   ├── base.py                # DatasetBundle, DatasetInfo, InputSpec (the contract)
+│   │   ├── datamodule.py          # SpectralDataModule (builder + operator + cache + loaders)
+│   │   ├── graph/                 # zinc.py, synthetic.py
+│   │   └── mesh/                  # mesh dataset contract (builders: to do)
+│   ├── spectral/
+│   │   ├── base.py                # SpectralOperator, SpectralData, attach()
+│   │   ├── graph_laplacian.py     # GraphLaplacian: sym / rw / comb, dense / sparse
+│   │   ├── mesh_laplacian.py      # MeshLaplaceBeltrami: cotan / robust, mass, area norm.
+│   │   └── cache.py               # SpectralDataset: on-disk spectral cache
+│   ├── pe/
+│   │   ├── base.py                # PEEncoder interface, random_sign_flip()
+│   │   └── lpe.py                 # NodeLPE (SAN), LapPE
+│   ├── models/
+│   │   ├── composite.py           # CompositeModel, build_model()
+│   │   ├── encoders.py            # categorical / continuous node encoders, EdgeEncoder
+│   │   ├── heads.py               # MLPReadout
+│   │   └── backbones/
+│   │       └── san_transformer.py # SAN full-graph Transformer (dense port of the DGL code)
+│   ├── tasks/base.py              # GraphRegression, GraphClassification, NodeClassification
+│   ├── training/
+│   │   ├── module.py              # BenchmarkModule (LightningModule)
+│   │   └── callbacks.py           # MinLRStopping, ComponentFreezer
+│   ├── checkpoints/
+│   │   ├── components.py          # export / read / load components, compatibility diff
+│   │   ├── meta.py                # component_meta(): the single metadata definition
+│   │   ├── zoo.py                 # zoo index, resolve("zoo:<name>"), add, sha256
+│   │   └── converters/san_dgl.py  # original SAN (DGL) checkpoint → components file
+│   └── cli/
+│       ├── main.py                # `spebench` dispatcher
+│       ├── train.py               # setup(), run(), Hydra entry point
+│       ├── precompute.py          # download + warm the spectral cache
+│       └── evaluate.py            # re-evaluate a finished run
+└── tests/                         # spectral, models, checkpoints, end-to-end training
+```
+
+Generated at run time (all git-ignored): `data/` (downloaded datasets), `cache/`
+(spectra), `outputs/` (single runs), `multirun/` (sweeps).
+
+### 3.4 Registry
+
+`spebench/registry.py` maps `(kind, name)` to a class or factory function. The kinds
+are `model`, `backbone`, `pe`, `encoder`, `head`, `dataset`, `spectral` and `task`.
+
+```python
+from spebench.registry import register, build
+
+@register("pe", "lpe_node")
+class NodeLPE(PEEncoder): ...
+
+pe = build("pe", {"name": "lpe_node", "k": 10, "dim": 8})   # → NodeLPE(k=10, dim=8)
+```
+
+Rules:
+
+* `build(kind, cfg, **extra)` instantiates `cfg["name"]` and passes every other field as
+  a keyword argument, plus `extra`. The framework uses `extra` to inject values that
+  come from the data, e.g. `hidden_dim` into the backbone and `in_dim`/`out_dim` into the
+  head.
+* **Reserved keys** are used by the framework and never passed to constructors: `name`,
+  `label`, `pretrained`, `freeze`, `pretrained_strict`.
+* `name: none` (or a `None` config) means *component disabled*, and `build` returns `None`.
+  This is how `pe=none` and `spectral=none` work.
+* Registration happens on import. `registry._ensure_loaded()` imports the packages
+  `data`, `models`, `pe`, `spectral` and `tasks`, so each new module must be imported in
+  its package `__init__.py`.
+* `spebench list` prints the contents of the registry.
+
+### 3.5 Data layer
+
+**The contract** (`data/base.py`). A dataset builder is a registered callable that
+returns a `DatasetBundle`:
+
+```python
+@dataclass
+class DatasetBundle:
+    train: Sequence[Data]; val: Sequence[Data]; test: Sequence[Data]
+    info: DatasetInfo
+
+@dataclass
+class DatasetInfo:
+    id: str                    # stable identifier, part of cache keys and checkpoint metadata
+    domain: "graph" | "mesh"
+    task: str                  # default task registry name, e.g. "graph_regression"
+    out_dim: int               # regression targets or number of classes
+    node_input: InputSpec      # how node features look
+    edge_input: InputSpec | None
+    extra: dict
+
+@dataclass
+class InputSpec:
+    kind: "categorical" | "continuous"
+    num_types: int | None      # categorical → embedding table
+    dim: int | None            # continuous  → linear projection
+```
+
+Models never import datasets. They only read `DatasetInfo` to size their input encoders
+and output head.
+
+**Fields each sample must provide:**
+
+| Domain | Required | Optional |
+|---|---|---|
+| graph | `x`, `edge_index`, `y` | `edge_attr` |
+| mesh | `pos [N,3]`, `face [3,F]`, `edge_index` (mesh edges, both directions), `y` | `x` |
+
+**Datasets available now:**
+
+| Name | Builder | Description |
+|---|---|---|
+| `zinc` | `data/graph/zinc.py` | ZINC 12k subset (10k/1k/1k), constrained-solubility regression, MAE. 28 atom types, bond types {1,2,3} (type 0 is reserved for SAN's fake edges). Downloaded by PyG on first use. |
+| `synthetic` | `data/graph/synthetic.py` | Tiny random graphs, target = edges/nodes. Seeded, no download. Used for smoke tests and debugging. |
+
+**`SpectralDataModule`** (`data/datamodule.py`) is the `LightningDataModule` used by every
+run. It:
+
+1. builds the `DatasetBundle` **eagerly**, because the model factory needs
+   `DatasetInfo` before the Trainer starts;
+2. builds the spectral operator and checks that it supports the dataset's domain (e.g.
+   `mesh_lbo` on ZINC is rejected);
+3. lazily wraps each split in a `SpectralDataset` (cache) when it is first requested;
+4. returns PyG `DataLoader`s (train shuffled, val/test not).
+
+### 3.6 Spectral stage
+
+**Interface** (`spectral/base.py`):
+
+```python
+class SpectralOperator(ABC):
+    domains: tuple[str, ...]                  # e.g. ("graph", "mesh")
+    def __init__(self, k: int, eigvec_norm: str = "none", **hparams): ...
+    def _compute(self, data) -> (eigvals [k_eff], eigvecs [N, k_eff], mass [N] | None)
+    def __call__(self, data) -> SpectralData   # common post-processing
+    def config(self) -> dict                   # cache key + checkpoint metadata
+```
+
+Common post-processing in `__call__`, applied to every operator:
+
+* eigenvalues are made real and non-negative (`abs`, since solvers can return `-1e-16`
+  for the zero eigenvalue) and sorted in ascending order, with eigenvectors reordered to
+  match;
+* `eigvec_norm="row"` optionally L2-normalizes every **node row** of the eigenvector
+  matrix. This reproduces the public SAN code (see §4).
+
+**Layout on the PyG `Data` object** (`attach()`). This is the layout used by SAN, so
+batching is plain node concatenation:
+
+| Field | Shape | Content |
+|---|---|---|
+| `data.eigvecs` | `[N, k]` | column *i* = *i*-th eigenvector; **NaN-padded** when `N < k` |
+| `data.eigvals` | `[N, k]` | eigenvalues repeated on every node; NaN-padded |
+| `data.mass` | `[N]` | lumped mass, only for operators that have one (meshes) |
+
+NaN marks "this frequency does not exist for this graph". PE encoders turn it into a
+mask (the LPE masks it in attention and in the sum pooling).
+
+**Graph Laplacian** (`spectral/graph_laplacian.py`, registry name `graph_laplacian`):
+
+| `normalization` | Operator | Used by |
+|---|---|---|
+| `sym` | `L = I − D^-½ A D^-½` | SAN, GT, GraphGPS LapPE |
+| `rw` | `L = I − D^-1 A`, solved as the symmetric pencil `(D − A, D)` | |
+| `comb` | `L = D − A` | |
+
+* The adjacency is built unweighted from `edge_index`, symmetrized, and has its diagonal
+  removed. Degrees are clipped at 1 so isolated nodes are safe (same as SAN).
+* `solver`: `dense` (exact `eigh`), `sparse` (shift-invert Lanczos, `eigsh` with
+  `sigma=-1e-6`), or `auto` (sparse above `sparse_threshold` nodes, default 2000).
+* The operator can also run on meshes (`domains = ("graph", "mesh")`), giving the
+  connectivity-only baseline for the comparison with the geometric operator.
+
+**Mesh Laplace–Beltrami** (`spectral/mesh_laplacian.py`, registry name `mesh_lbo`):
+
+* `weights=cotan`: `L = D − W` with `W_ij = (cot α_ij + cot β_ij)/2`, plus the
+  barycentric lumped mass `M_ii = Σ (area of adjacent triangles)/3`. This needs a manifold
+  mesh.
+* `weights=robust`: the intrinsic Laplacian of Sharp & Crane (2020), via
+  `robust-laplacian`. It works on non-manifold and poorly triangulated meshes.
+* Solves the **generalized** problem `L φ = λ M φ`. The eigenvectors are therefore
+  **M-orthonormal** (`φᵢᵀ M φⱼ = δᵢⱼ`), not orthonormal, and the mass is exported as
+  `data.mass` so downstream code can use the correct inner product.
+* `normalize_area=true` (default) rescales the shape to unit total area (`M → M / ΣM`),
+  so eigenvalues are comparable across shapes of different size. On a unit-area sphere
+  the eigenvalues are `l(l+1)·4π` with multiplicity `2l+1`, which is checked in the tests.
+* Uses a dense generalized `eigh` below `dense_threshold` vertices (default 500) and
+  shift-invert `eigsh` above it.
+
+**Cache** (`spectral/cache.py`). `SpectralDataset(base, operator, dataset_id, split,
+cache_dir)` wraps a split:
+
+* cache key = `sha1(dataset id, split, operator.config(), CACHE_VERSION)`, first 12 hex
+  characters;
+* files are `cache/spectral/<dataset_id>/<split>-<hash>.pt`, plus a readable `.json`
+  sidecar with the operator configuration;
+* the spectra are stored compactly (`k_eff` columns) and padded to `k` when a sample is
+  read (`__getitem__` clones the sample and attaches the fields);
+* any change to the operator configuration (e.g. `eigvec_norm`) produces a different
+  file, so stale caches are never reused. Increase `CACHE_VERSION` when the
+  post-processing code changes.
+
+### 3.7 PE encoders
+
+**Interface** (`pe/base.py`):
+
+```python
+class PEEncoder(nn.Module, ABC):
+    requires = ("eigvecs", "eigvals")    # batch fields it needs (checked at run time)
+    out_dim: int
+    def forward(self, batch) -> Tensor   # [num_nodes, out_dim]
+```
+
+A PE encoder reads only the spectral fields and never the raw node features. That is
+what makes its weights reusable across backbones, datasets and domains.
+
+`random_sign_flip(eigvecs, batch, num_graphs)` multiplies each eigenvector by a random
+±1, **independently for every graph** in the batch. It is only active in training mode.
+
+**`lpe_node`: SAN Learned Positional Encoding** (`pe/lpe.py`, `NodeLPE`):
+
+1. For each node *j*, build the sequence of *k* pairs `(φᵢ[j], λᵢ)`, shape `[N, k, 2]`.
+2. Lift each pair to `dim` with `linear_A` (`Linear(2, dim)`).
+3. Run a Transformer encoder (`PE_Transformer`, no positional encoding of its own)
+   **over the k frequencies**, sequence-first `[k, N, dim]`, with
+   `src_key_padding_mask` hiding padded frequencies.
+4. Set padded positions to zero and **sum over frequencies**, giving `[N, dim]`.
+
+| Parameter | Default | SAN name |
+|---|---|---|
+| `k` | `${spectral.k}` | `m` |
+| `dim` | 8 | `LPE_dim` |
+| `layers` | 2 | `LPE_layers` |
+| `heads` | 4 | `LPE_n_heads` |
+| `ff_dim` | 2048 | PyTorch default, kept for fidelity |
+| `dropout` | 0.1 | PyTorch default, kept for fidelity |
+| `sign_flip` | false | set by `fidelity` |
+
+The parameter names (`linear_A`, `PE_Transformer`) and the tensor layout match the
+original code, so original weights map one-to-one.
+
+**`lappe`: Laplacian PE** (`LapPE`): a linear projection of the *k* eigenvectors (NaN → 0),
+with sign flipping on by default. This is the simplest baseline (GT, GraphGPS).
+
+**`none`**: no PE. Use it with `spectral=none` for a structure-only baseline.
+
+### 3.8 Models
+
+**`CompositeModel`** (`models/composite.py`, registry name `composite`) is the generic
+"encoders + PE + backbone + readout + head" model. Most spectral-PE graph Transformers
+fit this template:
+
+```
+x ──node_encoder──► h₀ ─┐
+                        ├─ concat / add ─► dropout ─► backbone ─► readout ─► head ─► ŷ
+batch ──pe──────► pe ───┘                       ▲
+edge_attr ──edge_encoder──► e (+ fake-edge e) ──┘
+```
+
+| Option | Values | Meaning |
+|---|---|---|
+| `hidden_dim` | int | model width *d* |
+| `pe_combine` | `concat` | node embedding has `d − pe.dim` dims and the PE is concatenated (SAN code and paper §3) |
+| | `add` | PE projected to *d* (if needed) and summed |
+| `in_feat_dropout` | float | dropout after combining |
+| `readout` | `sum` / `mean` / `max` | graph pooling (only for graph-level tasks) |
+| `backbone` | registry config | `hidden_dim` is injected |
+| `head` | registry config | `in_dim = backbone.out_dim`, `out_dim = info.out_dim` injected |
+
+The prediction **level** comes from the task: `graph` pools and then applies the head;
+`node` applies the head to every node (e.g. mesh segmentation).
+
+`components()` returns the five units that are checkpointed independently:
+`node_encoder`, `edge_encoder`, `pe`, `backbone`, `head`.
+
+**Input encoders** (`models/encoders.py`):
+
+* node: `CategoricalEncoder` (an `nn.Embedding`) or `ContinuousEncoder` (an `nn.Linear`),
+  chosen from `info.node_input`;
+* edge: `EdgeEncoder` embeds real edges and provides `fake()`, the embedding used for
+  non-edges in full-graph attention. For categorical edges, type 0 is the fake type, as in
+  SAN. Datasets without edge features get two learned vectors (0 = fake, 1 = real).
+  Continuous edge features get a linear layer plus a learned fake vector.
+
+**Backbone interface:**
+
+```python
+forward(h [N, d], edge_index [2, E], edge_emb [E, d], fake_edge_emb [d], batch [N]) -> [N, out_dim]
+# and an `out_dim` attribute
+```
+
+**`san_transformer`** (`models/backbones/san_transformer.py`). This is a port of
+`layers/graph_transformer_layer.py` from the original repository. Attention covers the
+**full graph** (every ordered pair *i ≠ j*), with separate projections for real edges
+(`Q, K, E`) and fake edges (`Q_2, K_2, E_2`):
+
+```
+s_ij = Σ_d K[j]_d · Q[i]_d · E_ij,d / √d                         (per head)
+w_ij = exp(clamp(s_ij, −5, 5)) · { 1/(1+γ)  if j→i is a real edge
+                                 { γ/(1+γ)  otherwise
+h_i  = Σ_j w_ij V[j] / (Σ_j w_ij + 1e-6)
+```
+
+γ → 0 recovers sparse attention on real edges only (`full_graph=false` drops the fake
+branch entirely). The layer applies `O_h → residual → norm → FFN(d→2d→d) → residual →
+norm`. As in the original, edge features are **not** updated between layers.
+
+*Implementation.* The original uses DGL message passing on an explicit complete graph.
+Here each batch is turned into dense tensors `[B, n_max, n_max, d]` with
+`to_dense_batch`/`to_dense_adj`. This computes the same quantities, which a test checks
+against an edge-by-edge reimplementation of the DGL code, and it is fast on molecules.
+Memory is **O(B · n_max² · d)**, so large meshes will need a chunked or sparse variant
+(see `TODO.md`). Attention runs on the dense view, while BatchNorm/FFN run on the sparse
+`[N, d]` node tensor, so padding never reaches the norm statistics.
+
+| Parameter | Default (ZINC) | SAN name |
+|---|---|---|
+| `layers` | 10 | `GT_layers` |
+| `heads` | 8 | `GT_n_heads` |
+| `out_dim` | `${model.hidden_dim}` = 56 | `GT_out_dim` |
+| `gamma` | 1e-5 | `gamma` |
+| `full_graph` | true | `full_graph` |
+| `dropout` | 0.0 | `dropout` |
+| `layer_norm` / `batch_norm` | false / true | same |
+| `residual` | true | same |
+| `use_bias` | false | (fixed in the original) |
+
+**`mlp_readout`** (`models/heads.py`): the halving MLP from SAN/benchmarking-gnns,
+`in → in/2 → … → in/2^L → out` with ReLU, default `L = 2`.
+
+**Models that don't fit the template** (e.g. Specformer, which works in the spectral
+domain) register their own `model` entry with the constructor signature
+`(info, pe_cfg, level, **cfg)` and a `components()` method.
+
+### 3.9 Tasks
+
+`tasks/base.py`. A task defines the prediction level, target extraction, loss, metrics,
+and the metric monitored for model selection (default `val/loss`, minimized).
+
+| Name | Level | Loss | Metric | Examples |
+|---|---|---|---|---|
+| `graph_regression` | graph | L1 | MAE | ZINC |
+| `graph_classification` | graph | cross-entropy | accuracy | shape classification (SHREC'11, ModelNet) |
+| `node_classification` | node | cross-entropy | accuracy | PATTERN, CLUSTER, mesh segmentation |
+
+The task defaults to `DatasetInfo.task` and can be overridden with `task=<name>`.
+
+### 3.10 Training
+
+**`BenchmarkModule`** (`training/module.py`) wraps any model and any task:
+
+* logs `{train,val,test}/loss` and the task metrics per epoch;
+* uses **Adam** (`lr`, `weight_decay`) and **ReduceLROnPlateau** on the monitored metric
+  (`lr_reduce_factor`, `lr_patience`), as in SAN and benchmarking-gnns;
+* gives all parameters to the optimizer, including frozen ones (they get no gradient
+  while frozen and resume training when unfrozen).
+
+**Callbacks** (`training/callbacks.py`):
+
+* `MinLRStopping`: stops when the learning rate drops below `train.min_lr` (the SAN
+  stopping rule);
+* `ComponentFreezer`: freezes components permanently (`freeze: true`) or for the first
+  *N* epochs (`freeze: N`). Frozen components are also put in **eval mode**, so dropout
+  and BatchNorm statistics of a pretrained component are left untouched;
+* `ModelCheckpoint` saves `checkpoints/best.ckpt` (by `val/loss`) and `last.ckpt`;
+* `LearningRateMonitor` is active whenever a logger is.
+
+**`spebench train`** (`cli/train.py::run`) does the following:
+
+1. resolve the config and seed everything (`seed`);
+2. `setup()`: build the datamodule, then the task, then the model, then the component
+   metadata, then the module (`setup()` is shared with `evaluate`);
+3. load any requested pretrained components and build the freeze schedule;
+4. `trainer.fit` (stops at `max_epochs`, `max_time` (24 h default), or `min_lr`);
+5. `trainer.test` on the **best validation checkpoint**. This matches SAN, which reports
+   the test MAE at the epoch of best validation MAE;
+6. export `components.pt` (with the best weights) and write `results.json`.
+
+### 3.11 Checkpoints, metadata and the model zoo
+
+**Components file** (`components.pt`, written after every run):
+
+```python
+{
+  "format": 1,
+  "components": {"node_encoder": state_dict, "edge_encoder": ..., "pe": ...,
+                 "backbone": ..., "head": ...},
+  "meta":       {"pe": {...}, "backbone": {...}, ...},   # what the weights mean
+  "extra":      {"dataset": ..., "results": ..., "config": ...},
+}
+```
+
+A `components.json` sidecar holds the readable `meta` and `extra`.
+
+**Metadata** (`checkpoints/meta.py::component_meta`) is defined in one place and used by
+both training and the converters, so the two always agree:
+
+| Component | Metadata compared on load |
+|---|---|
+| `pe` | PE config **and the spectral operator config** (Laplacian, normalization, *k*, `eigvec_norm`) |
+| `backbone` | backbone config + `hidden_dim` |
+| `head` | head config, readout, dataset id, task |
+| `node_encoder` | dataset id, `pe_combine` |
+| `edge_encoder` | dataset id |
+
+The PE is tied to the **spectrum** it was trained on, not to the dataset. LPE weights
+trained on sym-normalized graph spectra are refused on unnormalized mesh spectra even
+when the tensor shapes match, unless you opt in.
+
+Keys that do not change what the weights mean are ignored in the comparison:
+`label`, `pretrained`, `freeze`, `pretrained_strict`, `dropout`, `in_feat_dropout`,
+`sign_flip`, `solver`, `sparse_threshold`, `dense_threshold`.
+
+**Loading** (`load_component`): it compares the stored and current metadata. If they
+differ, it raises `IncompatibleComponent` with a per-key diff, for example:
+
+```
+Component 'pe' from .../components.pt is incompatible with this run:
+  spectral.eigvec_norm: checkpoint='row', current='none'
+(set pretrained_strict=false to load anyway)
+```
+
+With `pretrained_strict=false` the mismatch is only logged as a warning. Use this for
+deliberate transfer experiments (e.g. graph-trained LPE on mesh spectra).
+
+**Model zoo** (`checkpoints/zoo.py`). `zoo/zoo.yaml` is a versioned index of named
+components files; the weights live in `zoo/weights/` (git-ignored).
+
+```yaml
+san_zinc_code:
+  description: SAN node-LPE on ZINC, san_code fidelity, seed 41
+  file: weights/san_zinc_code.pt    # relative to zoo/
+  url: null                         # optional: downloaded on first use
+  sha256: 3f2a…                     # optional: verified on every use
+  status: available                 # or: todo (placeholder, refuses to load)
+```
+
+A pretrained source in a config is either a **path** to a components file or
+**`zoo:<name>`**. `spebench zoo add` copies a file into the zoo, computes its checksum
+and registers it.
+
+**Converters** (`checkpoints/converters/`). `san_dgl.py` converts an original SAN
+(DGL) `SAN_NodeLPE` checkpoint, i.e. the `epoch_*.pkl` saved by
+`main_ZINC_graph_regression.py` together with its JSON config. Our modules reuse the
+original parameter names, so the conversion is a prefix rename:
+
+| Original | Here |
+|---|---|
+| `embedding_h.*` | `node_encoder.embedding.*` |
+| `embedding_e.*` | `edge_encoder.embedding.*` |
+| `linear_A.*` | `pe.linear_A.*` |
+| `PE_Transformer.*` | `pe.PE_Transformer.*` |
+| `layers.*` | `backbone.layers.*` |
+| `MLP_layer.*` | `head.*` |
+
+The converter also translates the original `net_params` into our configs, to build the
+metadata (`fidelity=san_code`).
+
+### 3.12 Configuration (Hydra)
+
+The configs ship inside the package (`src/spebench/configs/`). The root `train.yaml`:
+
+```yaml
+defaults:
+  - dataset: zinc
+  - spectral: graph_sym
+  - pe: lpe_node
+  - model: san
+  - fidelity: none
+  - logger: csv
+  - _self_
+  - experiment: null      # last: an experiment preset overrides everything above
+```
+
+**Config groups:**
+
+| Group | Options | Selects |
+|---|---|---|
+| `dataset` | `zinc`, `synthetic` | dataset builder and its arguments |
+| `spectral` | `graph_sym`, `graph_comb`, `mesh_cotan`, `mesh_robust`, `none` | spectral operator |
+| `pe` | `lpe_node`, `lappe`, `none` | PE encoder |
+| `model` | `san` | model, backbone and head |
+| `fidelity` | `none`, `san_code`, `san_paper` | presets that change several groups at once (§4) |
+| `experiment` | `san_zinc` | complete, named setups (reference hyper-parameters) |
+| `logger` | `csv`, `wandb`, `none` | experiment logging |
+
+**Top-level keys:**
+
+| Key | Default | Meaning |
+|---|---|---|
+| `seed` | 41 | global seed (`L.seed_everything`, workers included) |
+| `task` | `null` | `null` uses `DatasetInfo.task` |
+| `paths.root` | `$SPEBENCH_ROOT` or the current directory | root for everything below |
+| `paths.data_dir` / `cache_dir` / `zoo_dir` | `<root>/data`, `/cache`, `/zoo` | |
+| `train.batch_size` | 32 | |
+| `train.num_workers` | 0 | DataLoader workers |
+| `train.max_epochs` | 1000 | |
+| `train.max_time` | `"00:24:00:00"` | wall-clock budget (DD:HH:MM:SS) |
+| `train.lr` | 7e-4 | Adam learning rate |
+| `train.weight_decay` | 0.0 | |
+| `train.lr_reduce_factor` | 0.5 | ReduceLROnPlateau factor |
+| `train.lr_patience` | 25 | ReduceLROnPlateau patience (epochs) |
+| `train.min_lr` | 1e-6 | stop below this learning rate |
+| `train.grad_clip` | `null` | gradient clipping value |
+| `trainer.*` | `accelerator: auto`, `devices: 1`, `precision: 32-true`, ... | passed verbatim to `lightning.Trainer` |
+| `meta.fidelity` | set by the `fidelity` group | recorded in results and checkpoints |
+
+**Coupled values.** `pe.k` is `${spectral.k}`, so the PE always matches the number of
+eigenpairs computed: `spectral.k=16` changes both. `model.backbone.out_dim` is
+`${model.hidden_dim}`.
+
+**Presets.** `fidelity/*.yaml` and `experiment/*.yaml` use `# @package _global_` and can
+therefore set keys in any group. An experiment can also replace group choices with
+`override /group: option`.
+
+**Output directories:**
+
+* single run: `outputs/<dataset>/<model.label>-<pe>/<YYYY-MM-DD_HH-MM-SS>/`
+* sweep: `multirun/<timestamp>/<job number>_<overrides>/`
+
+---
+
+## 4. SAN in this framework
+
+`model=san` is the composite model with the `san_transformer` backbone, `pe=lpe_node`,
+`pe_combine=concat` and `readout=sum`. `experiment=san_zinc` reproduces
+`configs/ZINC/optimized` of the original repository:
+
+| | Value |
+|---|---|
+| Laplacian | `sym`, *k* = 10 |
+| LPE | dim 8, 2 layers, 4 heads |
+| Transformer | 10 layers, d = 56, 8 heads, γ = 1e-5, full graph, BatchNorm, residual, no dropout |
+| Optimization | Adam, lr 7e-4, batch 32, ReduceLROnPlateau(0.5, 25), stop at lr < 1e-6, ≤ 1000 epochs, ≤ 24 h |
+| Original seeds | 41, 55, 13, 88 |
+| Parameters | 454,697, equal to a hand count of the original modules |
+
+**Fidelity.** The public implementation and the paper disagree in ways that matter.
+`fidelity` selects which one to follow:
+
+| | `san_code` (default of `experiment=san_zinc`) | `san_paper` |
+|---|---|---|
+| Eigenvectors | L2-normalized per **node row** (`F.normalize(EigVecs, p=2, dim=1)` in `data/molecules.py`) | unit-norm eigenvectors from the solver |
+| Random sign flipping | **off**: computed in `train_ZINC_graph_regression.py` but never applied | **on**, independently per graph |
+| LPE combination | concatenated (`d − k` node embedding) | concatenated (paper §3) |
+
+```bash
+spebench train experiment=san_zinc                       # = fidelity=san_code
+spebench train experiment=san_zinc fidelity=san_paper
+```
+
+Because `eigvec_norm` is part of the spectral configuration, the two fidelities use
+different cache files and produce PE checkpoints that cannot be swapped by mistake.
+
+The original authors do not publish trained weights. The reference run needed for
+weight-level parity is tracked in `TODO.md`.
+
+---
+
+## 5. Command reference
+
+The `spebench` command is installed by `pip install -e .` (entry point
+`spebench.cli.main:main`). Run `spebench --help` for a summary.
+
+### `spebench train [overrides...]`
+
+Train, select the best validation checkpoint, test, and export components. Arguments
+are Hydra overrides.
+
+```bash
+# choose axes
+spebench train dataset=zinc spectral=graph_sym pe=lpe_node model=san
+spebench train experiment=san_zinc
+spebench train experiment=san_zinc fidelity=san_paper
+
+# change values
+spebench train experiment=san_zinc spectral.k=16                  # also changes pe.k
+spebench train experiment=san_zinc model.backbone.layers=6 model.hidden_dim=64
+spebench train experiment=san_zinc pe=lappe                       # swap the PE
+spebench train experiment=san_zinc pe=none spectral=none          # no-PE baseline
+spebench train experiment=san_zinc spectral=graph_comb            # different Laplacian
+spebench train experiment=san_zinc train.lr=1e-3 train.batch_size=64 seed=55
+spebench train experiment=san_zinc task=graph_regression
+
+# hardware / Lightning
+spebench train experiment=san_zinc trainer.accelerator=cpu
+spebench train experiment=san_zinc trainer.accelerator=gpu trainer.devices=1
+spebench train experiment=san_zinc trainer.precision=16-mixed
+spebench train experiment=san_zinc train.num_workers=4
+spebench train experiment=san_zinc trainer.fast_dev_run=true      # 1 batch each; tests the last weights (no best.ckpt)
+spebench train experiment=san_zinc train.max_epochs=5 trainer.enable_progress_bar=false
+spebench train experiment=san_zinc +trainer.limit_train_batches=0.1   # `+` adds a new key
+
+# logging
+spebench train experiment=san_zinc logger=wandb logger.project=my-project
+spebench train experiment=san_zinc logger=none
+
+# pretrained components (see §7)
+spebench train experiment=san_zinc pe.pretrained=zoo:san_zinc_code pe.freeze=true
+spebench train experiment=san_zinc pe.pretrained=path/to/components.pt pe.freeze=20
+spebench train experiment=san_zinc model.backbone.pretrained=zoo:san_zinc_code
+spebench train ... pe.pretrained=zoo:x pe.pretrained_strict=false
+
+# sweeps (Hydra multirun): the cartesian product of comma-separated values
+spebench train -m experiment=san_zinc seed=41,55,13,88
+spebench train -m experiment=san_zinc pe=lpe_node,lappe fidelity=san_code,san_paper
+```
+
+Hydra flags that are useful for checking a configuration before running it:
+
+```bash
+spebench train experiment=san_zinc --cfg job          # print the composed config, don't run
+spebench train experiment=san_zinc --cfg job --resolve  # with interpolations resolved
+spebench train --help                                  # groups, options and defaults
+```
+
+Environment variable: `SPEBENCH_ROOT=/path` moves `data/`, `cache/`, `zoo/`,
+`outputs/` and `multirun/` under that directory (useful on a cluster's scratch disk).
+
+### `spebench precompute [overrides...]`
+
+Download the dataset and warm the spectral cache without training. It takes the same
+overrides as `train`; only `dataset`, `spectral` and `paths` matter.
+
+```bash
+spebench precompute experiment=san_zinc
+spebench precompute experiment=san_zinc fidelity=san_paper   # the other eigvec_norm
+spebench precompute dataset=zinc spectral=graph_comb spectral.k=32
+```
+
+ZINC: about 50 s including the download, about 17 MB of cache.
+
+### `spebench evaluate <run_dir> [options]`
+
+Rebuild a finished run exactly from `<run_dir>/.hydra/config.yaml` and evaluate a
+checkpoint.
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--ckpt` | `best` | `best`, `last`, or a path to a `.ckpt` |
+| `--split` | `test` | `val` or `test` |
+| `--accelerator` | `auto` | Lightning accelerator |
+| `--root` | `.` | project root holding `data/` and `cache/` |
+
+```bash
+spebench evaluate outputs/zinc/san-lpe_node/2026-11-26_13-14-55
+spebench evaluate outputs/zinc/san-lpe_node/2026-11-26_13-14-55 --ckpt last --split val
+```
+
+### `spebench list`
+
+Print the registered components (by kind) and the options of every config group.
+
+### `spebench zoo ...`
+
+All subcommands accept `--zoo-dir DIR` (default: `$SPEBENCH_ROOT/zoo` or `./zoo`). Put it
+before the subcommand: `spebench zoo --zoo-dir DIR list`.
+
+```bash
+spebench zoo list                                         # name, status, description
+spebench zoo add <name> <components.pt> [-d "description"]
+spebench zoo convert-san <epoch_N.pkl> <original_config.json> <name>
+```
+
+* `add` copies the file (and its `.json` sidecar) to `zoo/weights/<name>.pt`, computes
+  its SHA-256 and registers it. It refuses to overwrite an existing available entry, but
+  it can fill in a `todo` placeholder.
+* `convert-san` converts an original SAN checkpoint (§3.11) and registers it.
+
+### Development
+
+```bash
+pytest                      # all tests
+pytest tests/test_models.py -k attention -q
+ruff check src tests        # lint
+ruff check --fix src tests
+```
+
+---
+
+## 6. Run outputs
+
+```
+outputs/zinc/san-lpe_node/2026-11-26_13-14-55/
+├── .hydra/
+│   ├── config.yaml          # the composed config (used by `evaluate`)
+│   ├── hydra.yaml
+│   └── overrides.yaml       # exactly what was typed on the command line
+├── checkpoints/
+│   ├── best.ckpt            # best val/loss (Lightning checkpoint)
+│   └── last.ckpt
+├── logs/version_0/
+│   ├── metrics.csv          # per-epoch train/val/test metrics and learning rate (logger=csv)
+│   └── hparams.yaml
+├── components.pt            # per-component weights + metadata (best weights)
+├── components.json          # readable metadata, results and config
+├── results.json             # test metrics, best val, epochs, #params, fidelity
+└── train.log                # Python log of the run
+```
+
+`spebench precompute` also creates a directory under `outputs/` that contains only
+`.hydra/` and `precompute.log`.
+
+---
+
+## 7. Workflows
+
+**Reproduce SAN on ZINC (four seeds).**
+
+```bash
+spebench precompute experiment=san_zinc
+spebench train -m experiment=san_zinc seed=41,55,13,88
+spebench train -m experiment=san_zinc fidelity=san_paper seed=41,55,13,88
+```
+
+On an Apple M5 (MPS) an epoch takes about 70 s, so a full run belongs on a CUDA GPU.
+
+**Publish a trained model to the zoo and reuse its PE.**
+
+```bash
+spebench zoo add san_zinc_code outputs/zinc/san-lpe_node/<ts>/components.pt -d "SAN ZINC seed 41"
+spebench train experiment=san_zinc pe.pretrained=zoo:san_zinc_code pe.freeze=true    # frozen
+spebench train experiment=san_zinc pe.pretrained=zoo:san_zinc_code pe.freeze=20      # then fine-tune
+spebench train experiment=san_zinc pe.pretrained=zoo:san_zinc_code                   # fine-tune from start
+```
+
+**Cross-domain transfer (graph-trained LPE on mesh spectra).** Once mesh datasets exist,
+the metadata check will refuse this load because the spectral operator differs. Opt in
+explicitly:
+
+```bash
+spebench train dataset=<mesh_dataset> spectral=mesh_cotan spectral.k=10 \
+    pe.pretrained=zoo:san_zinc_code pe.freeze=true pe.pretrained_strict=false
+```
+
+**Compare against the original SAN weights** (once produced, see `TODO.md`):
+
+```bash
+spebench zoo convert-san epoch_XXX.pkl configs/ZINC/optimized san_zinc_original
+```
+
+The converted entry holds the full model (all five components). To evaluate it directly,
+load every component in a run with `fidelity=san_code` and zero training epochs. A
+dedicated `evaluate --components` option is on the to-do list.
+
+---
+
+## 8. Extending the framework
+
+Every extension follows the same three steps: write a module, register it, add a
+config file. Run `spebench list` to check it was picked up.
+
+### A dataset
+
+```python
+# src/spebench/data/mesh/shrec.py
+from spebench.data.base import DatasetBundle, DatasetInfo, InputSpec
+from spebench.registry import register
+
+@register("dataset", "shrec11")
+def build_shrec11(root: str, max_vertices: int = 1000) -> DatasetBundle:
+    ...  # load, decimate, center; each Data has pos, face, edge_index, y
+    info = DatasetInfo(id=f"shrec11_v{max_vertices}", domain="mesh",
+                       task="graph_classification", out_dim=30,
+                       node_input=InputSpec("continuous", dim=3), edge_input=None)
+    return DatasetBundle(train, val, test, info)
+```
+
+Import it in `data/mesh/__init__.py`, then add `configs/dataset/shrec11.yaml`
+(`name: shrec11`, `root: ${paths.data_dir}`, ...). Put every preprocessing option that
+changes the samples into `DatasetInfo.id`, because the id is part of the cache key.
+
+### A PE encoder
+
+```python
+# src/spebench/pe/signnet.py
+from spebench.pe.base import PEEncoder
+from spebench.registry import register
+
+@register("pe", "signnet")
+class SignNet(PEEncoder):
+    requires = ("eigvecs", "eigvals")
+    def __init__(self, k: int, dim: int, ...):
+        super().__init__(out_dim=dim)
+    def forward(self, batch):          # -> [num_nodes, dim]
+        ...
+```
+
+Import it in `pe/__init__.py` and add `configs/pe/signnet.yaml` with `k: ${spectral.k}`,
+`pretrained: null`, `freeze: false`, `pretrained_strict: true`.
+
+### A backbone
+
+Register an `nn.Module` as `"backbone"` with an `out_dim` attribute and
+`forward(h, edge_index, edge_emb, fake_edge_emb, batch) -> [N, out_dim]`. The composite
+model injects `hidden_dim`. Add a `configs/model/<name>.yaml` that uses it.
+
+### A model that is not "PE + backbone"
+
+Register a `"model"` whose constructor is `(info, pe_cfg, level, **cfg)`, whose
+`forward(batch)` returns predictions, and which has a `components()` method returning
+`{name: module}` so checkpoints work. Add its fields to `checkpoints/meta.py` if it has
+components other than the standard five.
+
+### A spectral operator
+
+Subclass `SpectralOperator`, declare `domains`, pass every option that affects the
+output to `super().__init__(k, eigvec_norm, **hparams)` (so it ends up in the cache key
+and the metadata), and implement `_compute(data)` returning float64
+`(eigvals, eigvecs, mass_or_None)`. Register it as `"spectral"` and add a config.
+
+### A task
+
+Subclass `Task`, set `level`, implement `loss` and `metrics(prefix)` (a
+`torchmetrics.MetricCollection`), and override `target`, `monitor` or `mode` if needed.
+Register it as `"task"`.
+
+---
+
+## 9. Testing
+
+| File | What it checks |
+|---|---|
+| `tests/test_spectral.py` | path-graph spectrum in closed form; dense vs. sparse solvers for `sym`/`rw`/`comb`; SAN row normalization; NaN padding layout; cotangent LBO on a unit-area icosphere (λ = l(l+1)·4π, multiplicities 1/3/5, M-orthonormality); dense vs. sparse mesh solver; cache round-trip and key separation |
+| `tests/test_models.py` | dense SAN attention vs. an edge-by-edge reimplementation of the original DGL code; predictions independent of batch composition; ZINC parameter count; LPE ignores padded frequencies; sign flipping only in training |
+| `tests/test_checkpoints.py` | export/load round-trip; refusal (and opt-in override) on an `eigvec_norm` mismatch; SAN DGL converter on a state dict with the original key names; zoo `add`/`resolve`/`todo` |
+| `tests/test_train_smoke.py` | full Hydra → train → test → export on `synthetic`; reloading a frozen PE leaves its weights unchanged; experiment and fidelity presets compose correctly |
+
+The tests need no network access and no GPU, and run in about 2 seconds.
+
+---
+
+## 10. Status and limitations
+
+| Area | Status |
+|---|---|
+| Graph pipeline, ZINC, SAN node-LPE, LapPE | working, tested |
+| Mesh spectral operators (`mesh_lbo` cotan / robust) | working, tested; **no mesh datasets yet** |
+| SAN edge LPE | to do |
+| Dense attention on large meshes | O(B·n²·d) memory, needs a chunked or sparse variant |
+| Original SAN weights | not published; reference run postponed (`TODO.md`) |
+| Other PEs (SignNet, BasisNet, PEG, SPE, Specformer, MagLap, GPSE, NAPE, RWSE) | to do |
+| Results aggregation across seeds, dashboard | to do |
+
+See `TODO.md` for the detailed list.
+
+### References
+
+* Kreuzer et al., *Rethinking Graph Transformers with Spectral Attention*, NeurIPS 2021, and github.com/DevinKreuzer/SAN.
+* Dwivedi & Bresson, *A Generalization of Transformer Networks to Graphs*, 2021.
+* Lévy, *Laplace–Beltrami Eigenfunctions: Towards an Algorithm that "Understands" Geometry*, SMI 2006.
+* Vallet & Lévy, *Spectral Geometry Processing with Manifold Harmonics*, Eurographics 2008.
+* Sharp & Crane, *A Laplacian for Nonmanifold Triangle Meshes*, SGP 2020.
+* Rampášek et al., *Recipe for a General, Powerful, Scalable Graph Transformer* (GraphGPS), NeurIPS 2022.

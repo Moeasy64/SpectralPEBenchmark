@@ -1,0 +1,4 @@
+# needs `pip install -e .[wandb]`
+name: wandb
+project: spectral-pe-benchmark
+entity: null

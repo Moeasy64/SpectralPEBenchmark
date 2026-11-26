@@ -1,0 +1,4 @@
+# @package _global_
+# No preset: every option is whatever the other groups say.
+meta:
+  fidelity: none

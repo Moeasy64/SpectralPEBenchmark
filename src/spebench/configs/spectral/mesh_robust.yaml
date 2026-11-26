@@ -1,0 +1,7 @@
+# Intrinsic "robust" Laplacian (Sharp & Crane 2020); needs `pip install -e .[mesh]`
+name: mesh_lbo
+k: 32
+weights: robust
+normalize_area: true
+dense_threshold: 500
+eigvec_norm: none

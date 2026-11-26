@@ -1,0 +1,59 @@
+# Entry config for `spebench train` and `spebench precompute`.
+# Every group below is one axis of the benchmark; swap any of them from the CLI:
+#   spebench train dataset=zinc spectral=graph_sym pe=lpe_node model=san
+#   spebench train experiment=san_zinc fidelity=san_paper
+#   spebench train -m experiment=san_zinc seed=41,55,13,88
+defaults:
+  - dataset: zinc
+  - spectral: graph_sym
+  - pe: lpe_node
+  - model: san
+  - fidelity: none
+  - logger: csv
+  - _self_
+  - experiment: null
+
+seed: 41
+task: null            # null = the dataset's default task (DatasetInfo.task)
+
+paths:
+  root: ${oc.env:SPEBENCH_ROOT,${hydra:runtime.cwd}}
+  data_dir: ${paths.root}/data
+  cache_dir: ${paths.root}/cache
+  zoo_dir: ${paths.root}/zoo
+
+train:
+  batch_size: 32
+  num_workers: 0
+  max_epochs: 1000
+  max_time: "00:24:00:00"     # DD:HH:MM:SS, SAN's 24h budget
+  lr: 7.0e-4
+  weight_decay: 0.0
+  lr_reduce_factor: 0.5
+  lr_patience: 25
+  min_lr: 1.0e-6               # stop once the LR decays below this
+  grad_clip: null
+
+# Passed verbatim to lightning.Trainer (accelerator, devices, precision, fast_dev_run, ...)
+trainer:
+  accelerator: auto
+  devices: 1
+  precision: 32-true
+  deterministic: false
+  log_every_n_steps: 50
+  enable_progress_bar: true
+  enable_model_summary: true
+  fast_dev_run: false          # true = 1 batch of train/val/test, for debugging
+
+# meta.fidelity is set by the fidelity group (not here: _self_ would override it)
+
+# Output dirs cannot use ${paths.root}: it reads hydra:runtime.cwd, which is not set yet
+# when the multirun sweeper creates its directory. Relative paths resolve against the cwd.
+hydra:
+  job:
+    chdir: false
+  run:
+    dir: ${oc.env:SPEBENCH_ROOT,.}/outputs/${dataset.name}/${model.label}-${pe.name}/${now:%Y-%m-%d_%H-%M-%S}
+  sweep:
+    dir: ${oc.env:SPEBENCH_ROOT,.}/multirun/${now:%Y-%m-%d_%H-%M-%S}
+    subdir: ${hydra:job.num}_${hydra:job.override_dirname}

@@ -1,0 +1,13 @@
+# SAN node-wise Learned Positional Encoding. Defaults = configs/ZINC/optimized.
+name: lpe_node
+k: ${spectral.k}
+dim: 8              # LPE_dim
+layers: 2           # LPE_layers
+heads: 4            # LPE_n_heads
+ff_dim: 2048        # torch default, as in SAN
+dropout: 0.1        # torch default, as in SAN
+sign_flip: false
+# Pretrained weights: a components file path or zoo:<name>
+pretrained: null
+freeze: false       # true = always frozen, N = frozen for the first N epochs
+pretrained_strict: true

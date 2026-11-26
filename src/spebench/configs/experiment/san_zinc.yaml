@@ -1,0 +1,21 @@
+# @package _global_
+# SAN node-LPE on ZINC, hyper-parameters of configs/ZINC/optimized (reported MAE 0.139).
+# Original seeds: 41, 55, 13, 88  ->  spebench train -m experiment=san_zinc seed=41,55,13,88
+defaults:
+  - override /dataset: zinc
+  - override /spectral: graph_sym
+  - override /pe: lpe_node
+  - override /model: san
+  - override /fidelity: san_code
+
+seed: 41
+spectral:
+  k: 10
+train:
+  batch_size: 32
+  max_epochs: 1000
+  lr: 7.0e-4
+  weight_decay: 0.0
+  lr_reduce_factor: 0.5
+  lr_patience: 25
+  min_lr: 1.0e-6

@@ -1,0 +1,6 @@
+# Tiny random graphs for smoke tests and debugging (no download).
+name: synthetic
+num_graphs: 64
+min_nodes: 4
+max_nodes: 16
+seed: 0

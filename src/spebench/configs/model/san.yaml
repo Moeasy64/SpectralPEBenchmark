@@ -1,0 +1,29 @@
+# SAN = composite(encoders, PE, SAN full-graph Transformer, sum readout, MLP head).
+# Defaults = configs/ZINC/optimized of the reference implementation (~500k params).
+name: composite
+label: san
+hidden_dim: 56          # GT_hidden_dim
+pe_combine: concat      # node embedding gets hidden_dim - pe.dim dims
+in_feat_dropout: 0.0
+readout: sum
+backbone:
+  name: san_transformer
+  out_dim: ${model.hidden_dim}   # GT_out_dim
+  layers: 10            # GT_layers
+  heads: 8              # GT_n_heads
+  gamma: 1.0e-5         # weight of fake edges in the full-graph attention
+  full_graph: true
+  dropout: 0.0
+  layer_norm: false
+  batch_norm: true
+  residual: true
+  use_bias: false
+  pretrained: null
+  freeze: false
+  pretrained_strict: true
+head:
+  name: mlp_readout
+  layers: 2
+  pretrained: null
+  freeze: false
+  pretrained_strict: true
