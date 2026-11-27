@@ -2,7 +2,8 @@
 
 A PE encoder reads the spectral fields attached by the spectral stage
 (``eigvecs``, ``eigvals``, optionally ``mass``) from a PyG batch and returns one
-vector per node. It never sees raw node features and never knows the domain, which is
+vector per node (``level = "node"``) or one per node pair (``level = "edge"``, called
+with the pairs ``(src, dst)``; e.g. SAN's edge LPE). It never sees raw node features and never knows the domain, which is
 what lets the same encoder (and the same pretrained weights) be reused across
 backbones, datasets, graphs and meshes.
 """
@@ -20,14 +21,17 @@ from torch_geometric.data import Batch
 class PEEncoder(nn.Module, ABC):
     #: fields this encoder needs on the batch
     requires: ClassVar[tuple[str, ...]] = ("eigvecs", "eigvals")
+    #: "node": forward(batch) -> [N, out_dim]
+    #: "edge": forward(batch, src, dst) -> [P, out_dim], one vector per pair src -> dst
+    level: ClassVar[str] = "node"
 
     def __init__(self, out_dim: int) -> None:
         super().__init__()
         self.out_dim = out_dim
 
     @abstractmethod
-    def forward(self, batch: Batch) -> Tensor:
-        """Return node positional encodings of shape [num_nodes, out_dim]."""
+    def forward(self, batch: Batch, *pairs: Tensor) -> Tensor:
+        """Node PE [num_nodes, out_dim], or pair PE [num_pairs, out_dim] for edge PEs."""
 
     def check_batch(self, batch: Batch) -> None:
         missing = [f for f in self.requires if getattr(batch, f, None) is None]

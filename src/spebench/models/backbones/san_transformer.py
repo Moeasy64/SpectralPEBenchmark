@@ -40,34 +40,12 @@ import torch.nn.functional as F
 from torch import Tensor, nn
 from torch_geometric.utils import to_dense_adj, to_dense_batch
 
+from spebench.models.full_graph import full_graph_pairs
 from spebench.registry import register
 
 ATTENTION = ("sparse", "dense")
 
-
-def full_graph_pairs(
-    batch: Tensor, num_graphs: int, exclude: Tensor | None = None
-) -> tuple[Tensor, Tensor]:
-    """All ordered pairs (src -> dst), src != dst, of nodes in the same graph.
-
-    ``batch`` must be sorted (PyG batches are). Pairs listed in ``exclude`` ([2, E],
-    rows src / dst, e.g. the real edges) are left out; this uses direct indexing, O(P)
-    memory (``torch.isin`` on MPS compares all P x E pairs). Returns ``(src, dst)``.
-    """
-    dev = batch.device
-    counts = torch.bincount(batch, minlength=num_graphs)
-    ptr = torch.cumsum(counts, 0) - counts                 # first node of each graph
-    per_dst = counts[batch]                                # pairs ending at each node
-    block = torch.cumsum(per_dst, 0) - per_dst             # first pair of each dst
-    total = int(per_dst.sum())
-    dst = torch.repeat_interleave(torch.arange(batch.numel(), device=dev), per_dst, output_size=total)
-    pos = torch.arange(total, device=dev) - torch.repeat_interleave(block, per_dst, output_size=total)
-    src = ptr[batch[dst]] + pos
-    keep = src != dst
-    if exclude is not None and exclude.numel():
-        e_src, e_dst = exclude
-        keep[block[e_dst] + e_src - ptr[batch[e_src]]] = False
-    return src[keep], dst[keep]
+__all__ = ["ATTENTION", "SANTransformer", "full_graph_pairs"]
 
 
 class MultiHeadAttentionLayer(nn.Module):
@@ -138,7 +116,8 @@ class MultiHeadAttentionLayer(nn.Module):
             h:          [N, D]  node features
             edge_index: [2, E]  real edges (src, dst)
             e:          [E, D]  real edge embeddings
-            e_fake:     [D]     fake edge embedding (shared by all fake pairs)
+            e_fake:     [D] fake edge embedding shared by all fake pairs, or [P, D] one per
+                        fake pair (edge-level PE, e.g. SAN's edge LPE)
             fake_src, fake_dst: [P] fake pairs (ordered pairs i != j of the same graph
                 that are not real edges); ``None`` when ``full_graph`` is off.
         Returns:
@@ -156,7 +135,7 @@ class MultiHeadAttentionLayer(nn.Module):
         z = z.index_add_(0, dst, w)
         if self.full_graph and fake_src is not None and fake_src.numel():
             q2, k2 = self._heads(self.Q_2(h)), self._heads(self.K_2(h))
-            e2 = self._heads(self.E_2(e_fake))                              # [H, d]
+            e2 = self._heads(self.E_2(e_fake))                     # [H, d] or [P, H, d]
             s2 = (k2[fake_src] * q2[fake_dst] * e2).sum(-1) / scale         # [P, H]
             w2 = self.gamma * torch.exp(s2.clamp(-5, 5)) / (self.gamma + 1)
             wv = wv.index_add_(0, fake_dst, w2.unsqueeze(-1) * v[fake_src])
@@ -288,28 +267,43 @@ class SANTransformer(nn.Module):
         edge_emb: Tensor,
         fake_edge_emb: Tensor,
         batch: Tensor,
+        fake_pairs: tuple[Tensor, Tensor] | None = None,
     ) -> Tensor:
+        """
+        Args:
+            h: [N, D] node features; edge_index [2, E] real edges; edge_emb [E, D].
+            fake_edge_emb: [D] shared fake-edge embedding, or [P, D] one per fake pair.
+            fake_pairs: ``(src, dst)`` fake pairs from ``full_graph_pairs``; required when
+                ``fake_edge_emb`` is per pair, generated here otherwise.
+        """
+        if fake_edge_emb.dim() == 2 and fake_pairs is None:
+            raise ValueError("per-pair fake edge embeddings need fake_pairs")
+        if self.full_graph and fake_pairs is None:
+            num_graphs = int(batch.max()) + 1 if batch.numel() else 0
+            fake_pairs = full_graph_pairs(batch, num_graphs, exclude=edge_index)
         ctx = (self._dense_ctx if self.attention == "dense" else self._sparse_ctx)(
-            h, edge_index, edge_emb, fake_edge_emb, batch
+            h, edge_index, edge_emb, fake_edge_emb, batch, fake_pairs
         )
         for layer in self.layers:
             h = layer(h, batch, ctx)
         return h
 
-    def _dense_ctx(self, h, edge_index, edge_emb, fake_edge_emb, batch):
+    def _dense_ctx(self, h, edge_index, edge_emb, fake_edge_emb, batch, fake_pairs):
         _, node_mask = to_dense_batch(h, batch)
         n = node_mask.size(1)
         # to_dense_adj is indexed [b, src, dst]; transpose to [b, dst, src] (= [b, i, j])
         real = to_dense_adj(edge_index, batch, max_num_nodes=n).transpose(1, 2) > 0
-        e = to_dense_adj(edge_index, batch, edge_attr=edge_emb, max_num_nodes=n).transpose(1, 2)
-        e = torch.where(real.unsqueeze(-1), e, fake_edge_emb.view(1, 1, 1, -1))
+        if fake_edge_emb.dim() == 2:  # per-pair fake embeddings: scatter both lists
+            pairs = torch.cat((edge_index, torch.stack(fake_pairs)), dim=1)
+            attr = torch.cat((edge_emb, fake_edge_emb), dim=0)
+            e = to_dense_adj(pairs, batch, edge_attr=attr, max_num_nodes=n).transpose(1, 2)
+        else:
+            e = to_dense_adj(edge_index, batch, edge_attr=edge_emb, max_num_nodes=n).transpose(1, 2)
+            e = torch.where(real.unsqueeze(-1), e, fake_edge_emb.view(1, 1, 1, -1))
         return {"node_mask": node_mask, "real": real, "e": e}
 
-    def _sparse_ctx(self, h, edge_index, edge_emb, fake_edge_emb, batch):
-        fake_src = fake_dst = None
-        if self.full_graph:
-            num_graphs = int(batch.max()) + 1 if batch.numel() else 0
-            fake_src, fake_dst = full_graph_pairs(batch, num_graphs, exclude=edge_index)
+    def _sparse_ctx(self, h, edge_index, edge_emb, fake_edge_emb, batch, fake_pairs):
+        fake_src, fake_dst = fake_pairs if self.full_graph else (None, None)
         return {
             "edge_index": edge_index, "e": edge_emb, "e_fake": fake_edge_emb,
             "fake_src": fake_src, "fake_dst": fake_dst,

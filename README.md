@@ -172,7 +172,7 @@ spectralPEBenchmark/
 │   │   ├── train.yaml             #   root config: defaults list, paths, train, trainer
 │   │   ├── dataset/               #   zinc, molhiv, pattern, cluster, synthetic
 │   │   ├── spectral/              #   graph_sym, graph_comb, mesh_cotan, mesh_robust, none
-│   │   ├── pe/                    #   lpe_node, lappe, none
+│   │   ├── pe/                    #   lpe_node, lpe_edge, lappe, none
 │   │   ├── model/                 #   san
 │   │   ├── fidelity/              #   none, san_code, san_paper
 │   │   ├── experiment/            #   san_zinc, san_molhiv, san_pattern
@@ -189,9 +189,10 @@ spectralPEBenchmark/
 │   │   └── cache.py               # SpectralDataset: on-disk spectral cache
 │   ├── pe/
 │   │   ├── base.py                # PEEncoder interface, random_sign_flip()
-│   │   └── lpe.py                 # NodeLPE (SAN), LapPE
+│   │   └── lpe.py                 # NodeLPE, EdgeLPE (SAN), LapPE
 │   ├── models/
 │   │   ├── composite.py           # CompositeModel, build_model()
+│   │   ├── full_graph.py          # full_graph_pairs(): fake-edge pairs of the complete graph
 │   │   ├── encoders.py            # categorical / multi-categorical / continuous, EdgeEncoder
 │   │   ├── heads.py               # MLPReadout
 │   │   └── backbones/
@@ -390,8 +391,15 @@ cache_dir)` wraps a split:
 class PEEncoder(nn.Module, ABC):
     requires = ("eigvecs", "eigvals")    # batch fields it needs (checked at run time)
     out_dim: int
-    def forward(self, batch) -> Tensor   # [num_nodes, out_dim]
+    level = "node"                       # or "edge"
+    def forward(self, batch) -> Tensor   # node PE: [num_nodes, out_dim]
+    # edge PE: forward(batch, src, dst) -> [num_pairs, out_dim], one per pair src -> dst
 ```
+
+`CompositeModel` reads `level`. A node PE is combined with the node embedding. An edge
+PE is combined with the embeddings of the real edges and, with `backbone.full_graph`, of
+the fake pairs. These are generated once per batch by `models/full_graph.py` and passed
+to the backbone (`fake_pairs=`), so fake edges can carry per-pair embeddings.
 
 A PE encoder reads only the spectral fields and never the raw node features. That is
 what makes its weights reusable across backbones, datasets and domains.
@@ -426,6 +434,49 @@ random ±1, only in training mode. The `sign_flip` option of a PE selects the mo
 
 The parameter names (`linear_A`, `PE_Transformer`) and the tensor layout match the
 original code, so original weights map one-to-one.
+
+**`lpe_edge`: SAN edge-wise LPE** (`pe/lpe.py`, `EdgeLPE`; `SAN_EdgeLPE` in the
+original, SAN paper Appendix A). An **edge-level** PE (`level = "edge"`): it is called
+with a list of node pairs and returns one vector per pair.
+
+1. For the pair j → i and each frequency *k*, build the triple
+   `(|φ_k[j] − φ_k[i]|, φ_k[j]·φ_k[i], λ_k)` (the "diffusion distance" and "Green
+   function" terms), shape `[P, k, 3]`.
+2. Apply the same `linear_A` (`Linear(3, dim)`), the Transformer over frequencies with
+   padding mask, and the sum, as `lpe_node`.
+3. The composite model computes it for **every attended pair**: the real edges, and with
+   `backbone.full_graph` every fake pair as well. This matches the original, which builds
+   the complete graph before adding the edge features. Each fake pair then carries its
+   own embedding `[fake type ‖ PE_ij]` instead of the single shared fake vector.
+4. With `pe_combine=concat` the **edge** embedding gets `d − dim` dims and the node
+   embedding the full `d`, as in `SAN_EdgeLPE`.
+
+Both features are invariant to the sign of each eigenvector, so sign flipping has no
+effect. `sign_flip` is accepted only so that the fidelity presets apply unchanged.
+Original `SAN_EdgeLPE` weights convert with the same prefix rename as the node LPE.
+
+**Cost.** The LPE Transformer runs on (pairs × *k*) tokens instead of (nodes × *k*). The
+SAN paper notes this "prevent[s] the use of large batch sizes" and reports no edge-LPE
+results. Measured on Apple M5 (MPS), ZINC, `experiment=san_zinc pe=lpe_edge`, training
+only:
+
+| Setting | Time | Memory |
+|---|---|---|
+| faithful (`ff_dim` 2048, batch 32) | ~20 s/batch (memory thrashing) | 17.5 GB |
+| faithful, `train.batch_size=8` | 443 ms/batch, ~9 min/epoch | 4.2 GB |
+| `pe.ff_dim=64` (batch 32) | 220 ms/batch, ~1.1 min/epoch | 1.4 GB |
+| `model.backbone.full_graph=false` (PE on real edges only) | 105 ms/batch, ~0.5 min/epoch | 1.1 GB |
+
+With the MOLHIV and PATTERN presets, the faithful setting runs out of memory on a 24 GB
+Mac. `ff_dim` 2048 is only PyTorch's default feed-forward width (the original never sets
+it), so a smaller `pe.ff_dim` is the natural knob. Record it with your results, because
+it changes the parameter count.
+
+```bash
+spebench train experiment=san_zinc pe=lpe_edge                       # faithful
+spebench train experiment=san_zinc pe=lpe_edge pe.ff_dim=64          # practical
+spebench train experiment=san_pattern pe=lpe_edge pe.dim=16 pe.layers=3 pe.ff_dim=64 train.batch_size=8
+```
 
 **`lappe`: Laplacian PE** (`LapPE`): a linear projection of the *k* eigenvectors (NaN → 0),
 with sign flipping on by default. This is the simplest baseline (GT, GraphGPS).
@@ -703,7 +754,7 @@ defaults:
 |---|---|---|
 | `dataset` | `zinc`, `molhiv`, `pattern`, `cluster`, `synthetic` | dataset builder and its arguments |
 | `spectral` | `graph_sym`, `graph_comb`, `mesh_cotan`, `mesh_robust`, `none` | spectral operator |
-| `pe` | `lpe_node`, `lappe`, `none` | PE encoder |
+| `pe` | `lpe_node`, `lpe_edge`, `lappe`, `none` | PE encoder |
 | `model` | `san` | model, backbone and head |
 | `fidelity` | `none`, `san_code`, `san_paper` | presets that change several groups at once (§4) |
 | `experiment` | `san_zinc`, `san_molhiv`, `san_pattern` | complete, named setups (reference hyper-parameters) |
@@ -1090,12 +1141,12 @@ Register it as `"task"`.
 | File | What it checks |
 |---|---|
 | `tests/test_spectral.py` | path-graph spectrum in closed form; dense vs. sparse solvers for `sym`/`rw`/`comb`; SAN row normalization; NaN padding layout; cotangent LBO on a unit-area icosphere (λ = l(l+1)·4π, multiplicities 1/3/5, M-orthonormality); dense vs. sparse mesh solver; cache round-trip and key separation |
-| `tests/test_models.py` | dense and sparse SAN attention vs. an edge-by-edge reimplementation of the original DGL code; sparse = dense on a full model; `full_graph_pairs` (with excluded edges); predictions independent of batch composition; ZINC parameter count; LPE ignores padded frequencies; sign flipping only in training; `none`/`graph`/`batch` sign-flip modes; multi-categorical encoders (incl. graphs without edges) |
+| `tests/test_models.py` | dense and sparse SAN attention vs. an edge-by-edge reimplementation of the original DGL code; sparse = dense on a full model; edge LPE vs. a transcription of the original `SAN_EdgeLPE.forward` + `add_edge_laplace_feats` (incl. padded frequencies), its sign invariance, layout (full-width nodes, narrower edges), sparse = dense and batch independence with per-pair fake embeddings; `full_graph_pairs` (with excluded edges); predictions independent of batch composition; ZINC parameter count; LPE ignores padded frequencies; sign flipping only in training; `none`/`graph`/`batch` sign-flip modes; multi-categorical encoders (incl. graphs without edges) |
 | `tests/test_tasks.py` | SBM weighted loss and `accuracy_SBM` vs. literal copies of the SAN / benchmarking-gnns code; batch-averaged accuracy; MOLHIV BCE = SAN's sigmoid + `BCELoss`, ROC-AUC = `sklearn.roc_auc_score` (the OGB evaluator) |
-| `tests/test_checkpoints.py` | export/load round-trip; refusal (and opt-in override) on an `eigvec_norm` mismatch; SAN DGL converter on a state dict with the original key names; zoo `add`/`resolve`/`todo` |
+| `tests/test_checkpoints.py` | export/load round-trip; refusal (and opt-in override) on an `eigvec_norm` mismatch; SAN DGL converter (node and edge LPE) on a state dict with the original key names; zoo `add`/`resolve`/`todo` |
 | `tests/test_train_smoke.py` | full Hydra → train → test → export on `synthetic`, for regression, binary graph classification and SBM node classification; reloading a frozen PE leaves its weights unchanged; all experiment and fidelity presets compose correctly (incl. the per-dataset `san_code` sign flip); CLI multirun |
 
-The tests need no network access and no GPU (33 tests).
+The tests need no network access and no GPU (37 tests).
 
 ---
 

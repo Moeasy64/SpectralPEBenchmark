@@ -1,4 +1,5 @@
-"""Convert an original SAN (DGL) ``SAN_NodeLPE`` checkpoint into a components file.
+"""Convert an original SAN (DGL) ``SAN_NodeLPE`` / ``SAN_EdgeLPE`` checkpoint into a
+components file.
 
 The original training script saves ``model.state_dict()`` as ``epoch_<n>.pkl``
 (``main_ZINC_graph_regression.py``) next to the JSON config it was run with
@@ -11,6 +12,9 @@ the conversion is a prefix rename:
     PE_Transformer.*  -> pe.PE_Transformer.*
     layers.*          -> backbone.layers.*
     MLP_layer.*       -> head.*
+
+The two LPE variants use the same names (``linear_A`` is Linear(2, d) for nodes and
+Linear(3, d) for edges), so only the PE name in the metadata differs.
 
 STATUS: the mapping is tested against a synthetic state dict with the original key
 names (tests/test_checkpoints.py) but not yet against real original weights. See
@@ -51,13 +55,14 @@ def split_state_dict(sd: dict[str, torch.Tensor]) -> dict[str, dict[str, torch.T
 
 def config_to_run(net_params: dict[str, Any]) -> dict[str, Any]:
     """Translate the original ``net_params`` into our config groups (for metadata/review)."""
-    if net_params.get("LPE") != "node":
-        raise NotImplementedError("Only SAN_NodeLPE checkpoints are supported for now")
+    lpe = net_params.get("LPE")
+    if lpe not in ("node", "edge"):
+        raise NotImplementedError(f"LPE={lpe!r}: only SAN_NodeLPE / SAN_EdgeLPE are supported")
     k = net_params["m"]
     return {
         "spectral": {"name": "graph_laplacian", "k": k, "normalization": "sym", "eigvec_norm": "row"},
         "pe": {
-            "name": "lpe_node",
+            "name": f"lpe_{lpe}",
             "k": k,
             "dim": net_params["LPE_dim"],
             "layers": net_params["LPE_layers"],

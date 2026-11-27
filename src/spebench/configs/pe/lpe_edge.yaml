@@ -1,0 +1,14 @@
+# SAN edge-wise Learned Positional Encoding (SAN_EdgeLPE): one vector per attended pair
+# from (|phi_j - phi_i|, phi_j * phi_i, lambda), concatenated to the edge embedding.
+# Same defaults as lpe_node (the SAN repo ships no optimized edge-LPE config).
+name: lpe_edge
+k: ${spectral.k}
+dim: 8              # LPE_dim
+layers: 2           # LPE_layers
+heads: 4            # LPE_n_heads
+ff_dim: 2048        # torch default, as in SAN
+dropout: 0.1        # torch default, as in SAN
+sign_flip: false    # no effect: the edge features are sign invariant
+pretrained: null
+freeze: false
+pretrained_strict: true

@@ -77,6 +77,13 @@ def test_train_classification_tasks(tmp_path, target, metric):
     assert res["best_checkpoint"] and res["best_checkpoint"].endswith("best.ckpt")
 
 
+def test_train_edge_lpe(tmp_path):
+    res = run(_cfg(tmp_path, "pe=lpe_edge", "fidelity=san_code"), tmp_path / "edge")
+    assert "test/mae" in res["test"]
+    blob = read_components(tmp_path / "edge" / "components.pt")
+    assert blob["meta"]["pe"]["config"]["name"] == "lpe_edge"
+
+
 def test_cli_multirun_sweep(tmp_path):
     """`spebench train -m ...` goes through Hydra's sweeper (regression: sweep.dir resolution)."""
     import os

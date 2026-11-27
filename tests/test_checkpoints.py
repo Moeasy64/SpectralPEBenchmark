@@ -21,8 +21,8 @@ NET_PARAMS = {  # configs/ZINC/optimized of the original repo
 }
 
 
-def run_cfg(k: int = 10, eigvec_norm: str = "row") -> dict:
-    run = san_dgl.config_to_run(NET_PARAMS)
+def run_cfg(k: int = 10, eigvec_norm: str = "row", lpe: str = "node") -> dict:
+    run = san_dgl.config_to_run({**NET_PARAMS, "LPE": lpe})
     run["spectral"].update(k=k, eigvec_norm=eigvec_norm)
     run["pe"].update(k=k)
     return run
@@ -55,9 +55,11 @@ def test_incompatible_spectral_operator_is_refused(tmp_path):
     load_component(make(other), "pe", path, other_meta["pe"], strict=False)  # warns only
 
 
-def test_san_dgl_converter(tmp_path):
+@pytest.mark.parametrize("lpe", ["node", "edge"])
+def test_san_dgl_converter(tmp_path, lpe):
     """Original key names -> our components; then loading with strict metadata succeeds."""
-    run = run_cfg()
+    run = run_cfg(lpe=lpe)
+    assert run["pe"]["name"] == f"lpe_{lpe}"
     ours = make(run)
     inverse = {v: k for k, v in san_dgl.PREFIXES.items()}
     original = {}
@@ -69,7 +71,7 @@ def test_san_dgl_converter(tmp_path):
     assert "layers.0.attention.Q_2.weight" in original and "MLP_layer.FC_layers.2.bias" in original
 
     torch.save(original, tmp_path / "epoch_1.pkl")
-    (tmp_path / "optimized").write_text(json.dumps({"net_params": NET_PARAMS}))
+    (tmp_path / "optimized").write_text(json.dumps({"net_params": {**NET_PARAMS, "LPE": lpe}}))
     out = san_dgl.convert(tmp_path / "epoch_1.pkl", tmp_path / "optimized", tmp_path / "c.pt")
 
     fresh = make(run)

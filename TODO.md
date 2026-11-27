@@ -20,7 +20,10 @@ port against the original:
 
 ## SAN port
 
-- [ ] Edge LPE (`SAN_EdgeLPE`): relative PE over all node pairs from |φ_i - φ_j|, φ_i·φ_j, λ.
+- [x] Edge LPE (`SAN_EdgeLPE`, `pe=lpe_edge`): relative PE over all attended pairs from
+      |φ_i - φ_j|, φ_i·φ_j, λ; tested against the original forward.
+- [ ] Edge LPE runs: the SAN paper reports none (too costly). Decide the protocol
+      (faithful `ff_dim` 2048 with small batches on the lab GPU, or `pe.ff_dim=64`).
 - [ ] Full ZINC reproduction (reported 0.139 ± 0.006 MAE) for both fidelities.
       Our port has 454,697 parameters, equal to a hand count of the original modules.
       Speed (sparse attention, Apple M5 MPS): ~0.6 min/epoch training, so a full run

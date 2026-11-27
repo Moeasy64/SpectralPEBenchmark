@@ -205,3 +205,60 @@ def test_multi_categorical_encoders():
     assert edge(torch.zeros(3, 3, dtype=torch.long), 3, torch.device("cpu")).shape == (3, 8)
     assert edge(torch.zeros(0, 3, dtype=torch.long), 0, torch.device("cpu")).shape == (0, 8)
     assert edge.fake().shape == (8,)
+
+
+EDGE_PE_CFG = {**PE_CFG, "name": "lpe_edge"}
+
+
+def original_edge_lpe(pe, eigvecs, eigvals, src, dst):
+    """SAN_EdgeLPE.forward + add_edge_laplace_feats of the original code, transcribed."""
+    diff = torch.abs(eigvecs[src] - eigvecs[dst]).unsqueeze(2)
+    product = torch.mul(eigvecs[src], eigvecs[dst]).unsqueeze(2)
+    EigVals = eigvals[src].unsqueeze(2)
+    PosEnc = torch.cat((diff, product, EigVals), 2)
+    empty_mask = torch.isnan(PosEnc)
+    PosEnc[empty_mask] = 0
+    PosEnc = torch.transpose(PosEnc, 0, 1).float()
+    PosEnc = pe.linear_A(PosEnc)
+    PosEnc = pe.PE_Transformer(src=PosEnc, src_key_padding_mask=empty_mask[:, :, 0])
+    PosEnc[torch.transpose(empty_mask, 0, 1)[:, :, 0]] = float("nan")
+    return torch.nansum(PosEnc, 0, keepdim=False)
+
+
+def test_edge_lpe_matches_original():
+    from spebench.models.full_graph import full_graph_pairs
+
+    model = build_model(SAN_CFG, EDGE_PE_CFG, INFO, level="graph").eval()
+    b = Batch.from_data_list([random_graph(n) for n in (3, 8, 1)])  # 3 nodes < k: padded
+    src, dst = full_graph_pairs(b.batch, b.num_graphs)  # the DGL complete graph
+    ours = model.pe(b, src, dst)
+    ref = original_edge_lpe(model.pe, b.eigvecs.clone(), b.eigvals, src, dst)
+    torch.testing.assert_close(ours, ref, atol=1e-5, rtol=1e-4)
+    # sign invariance: flipping any eigenvector changes nothing
+    flipped = b.clone()
+    flipped.eigvecs = b.eigvecs * torch.tensor([1.0, -1, 1, -1, -1, 1])
+    torch.testing.assert_close(model.pe(flipped, src, dst), ours)
+
+
+def test_edge_lpe_model_layout_and_equivalences():
+    import copy
+
+    model = build_model(SAN_CFG, EDGE_PE_CFG, INFO, level="graph").eval()
+    # SAN_EdgeLPE: full-width node embedding, edge embedding shrinks by LPE_dim
+    assert model.node_encoder.embedding.embedding_dim == 16
+    assert model.edge_encoder.embedding.embedding_dim == 16 - 4
+    assert model.pe.linear_A.in_features == 3
+    graphs = [random_graph(n) for n in (4, 9, 2, 6)]
+    together = model(Batch.from_data_list(graphs))
+    alone = torch.cat([model(Batch.from_data_list([g])) for g in graphs])
+    torch.testing.assert_close(together, alone, atol=1e-5, rtol=1e-4)
+    cfg = copy.deepcopy(SAN_CFG)
+    cfg["backbone"]["attention"] = "dense"
+    dense = build_model(cfg, EDGE_PE_CFG, INFO, level="graph").eval()
+    dense.load_state_dict(model.state_dict())
+    torch.testing.assert_close(dense(Batch.from_data_list(graphs)), together, atol=1e-5, rtol=1e-4)
+    # without full_graph only real edges get an edge PE (and no fake branch)
+    cfg = copy.deepcopy(SAN_CFG)
+    cfg["backbone"]["full_graph"] = False
+    sparse_only = build_model(cfg, EDGE_PE_CFG, INFO, level="graph").eval()
+    assert torch.isfinite(sparse_only(Batch.from_data_list(graphs))).all()
