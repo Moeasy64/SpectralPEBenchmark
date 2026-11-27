@@ -1,0 +1,5 @@
+# SBM PATTERN (10k/2k/2k), node classification (2 classes), weighted accuracy.
+name: pattern
+root: ${paths.dataset_dir}
+reference:
+  san_sign_flip: batch   # train/train_SBMs_node_classification.py

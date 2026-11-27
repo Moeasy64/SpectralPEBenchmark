@@ -2,3 +2,5 @@
 name: zinc
 root: ${paths.dataset_dir}
 subset: true
+reference:
+  san_sign_flip: false   # the SAN ZINC code draws the signs but never applies them

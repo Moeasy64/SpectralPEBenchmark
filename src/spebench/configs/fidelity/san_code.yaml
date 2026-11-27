@@ -1,10 +1,13 @@
 # @package _global_
 # Reproduce the public SAN implementation (github.com/DevinKreuzer/SAN):
-#  - eigenvectors L2-normalized per node row (data/molecules.py, F.normalize(dim=1))
-#  - no sign flipping: it is computed in train_ZINC_graph_regression.py but never applied
+#  - eigenvectors L2-normalized per node row (F.normalize(dim=1) in every data/*.py)
+#  - sign flipping as the original code does it for this dataset, read from
+#    dataset.reference.san_sign_flip:
+#      ZINC            computed in train_ZINC_graph_regression.py but never applied -> false
+#      MOLHIV, SBMs    applied, one sign per eigenvector for the whole batch     -> batch
 spectral:
   eigvec_norm: row
 pe:
-  sign_flip: false
+  sign_flip: ${oc.select:dataset.reference.san_sign_flip,false}
 meta:
   fidelity: san_code

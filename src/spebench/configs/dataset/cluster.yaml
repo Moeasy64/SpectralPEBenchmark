@@ -1,0 +1,5 @@
+# SBM CLUSTER (10k/1k/1k), node classification (6 classes), weighted accuracy.
+name: cluster
+root: ${paths.dataset_dir}
+reference:
+  san_sign_flip: batch   # train/train_SBMs_node_classification.py

@@ -23,20 +23,28 @@ port against the original:
 - [ ] Edge LPE (`SAN_EdgeLPE`): relative PE over all node pairs from |φ_i - φ_j|, φ_i·φ_j, λ.
 - [ ] Full ZINC reproduction (reported 0.139 ± 0.006 MAE) for both fidelities.
       Our port has 454,697 parameters, equal to a hand count of the original modules.
-      Speed: ~70 s/epoch on Apple M5 (MPS), so a full run (up to 1000 epochs / 24 h)
-      belongs on the lab GPU.
+      Speed (sparse attention, Apple M5 MPS): ~0.6 min/epoch training, so a full run
+      (up to 1000 epochs / 24 h) belongs on the lab GPU.
 - [x] Model selection matches the original: SAN reports the test MAE at the epoch of best
       validation MAE; we test the best `val/loss` checkpoint (= val MAE with the L1 loss).
-- [ ] PATTERN / CLUSTER (node classification), MOLHIV / MOLPCBA.
+- [x] ogbg-molhiv and PATTERN: builders, tasks (ROC-AUC, SBM weighted loss/accuracy),
+      `san_molhiv` / `san_pattern` presets, per-dataset `san_code` sign flip.
+- [ ] Full runs: MOLHIV (reported 77.85 ± 0.247 % ROC-AUC) and PATTERN (86.581 ±
+      0.037 %) for both fidelities, on the lab GPU.
+- [ ] CLUSTER: builder and config are in place but never downloaded or run; check that
+      PyG's x is the 7-type one-hot assumed in `dataset/graph/sbm.py`, and add the
+      `san_cluster` preset from `configs/CLUSTER/optimized`.
+- [ ] MOLPCBA (multi-task average precision) if needed later.
 
 ## Meshes
 
-- [ ] Choose the 3D task(s) (to be provided): classification (SHREC'11, ModelNet meshes),
-      segmentation (HumanSeg, COSEG), correspondence (FAUST).
+- [ ] 3D datasets: probably **ShapeNetPart** and **SURREAL** to start with; the precise
+      references (versions, splits, tasks, metrics) will come from the supervisor.
 - [ ] Mesh dataset builders in `dataset/mesh/` (loading, decimation to a bounded vertex
       count, centering, `edge_index` from faces).
-- [ ] Scalable attention for N ≫ 100: chunked/sparse `san_transformer` (dense
-      [B, N, N, d] does not fit for thousands of vertices).
+- [ ] Scalable attention for N ≫ 1000: the `sparse` SAN attention removes batch padding
+      but is still O(n²) per graph, which does not fit meshes with thousands of vertices
+      (options: sparse-only γ = 0, kNN/radius fake edges, linear attention as in WIRE).
 - [ ] Eigenvalue scale: graph `sym` spectra lie in [0, 2], mesh LBO spectra are
       unbounded; define the normalization used for cross-domain PE transfer.
 - [ ] Optional descriptors on top of `SpectralData`: HKS / WKS.

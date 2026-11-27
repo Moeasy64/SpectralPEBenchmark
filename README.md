@@ -47,10 +47,12 @@ core. The first model implemented is **SAN** (Kreuzer et al., 2021).
 uv venv --python 3.12 .venv && source .venv/bin/activate
 uv pip install -e ".[dev]"
 
-pytest                                            # 20 tests, ~2 s, no download
+pytest                                            # 30 tests, no download
 spebench list                                     # what is available
 spebench train dataset=synthetic trainer.fast_dev_run=true   # smoke test, no download
 spebench train experiment=san_zinc                # SAN on ZINC, reference hyper-parameters
+spebench train experiment=san_pattern             # SAN on PATTERN (node classification)
+uv pip install -e ".[ogb]" && spebench train experiment=san_molhiv   # SAN on ogbg-molhiv
 ```
 
 ---
@@ -76,6 +78,7 @@ Optional extras (combine with commas, e.g. `".[dev,mesh,wandb]"`):
 | Extra | Installs | Needed for |
 |---|---|---|
 | `dev` | `pytest`, `ruff` | tests and linting |
+| `ogb` | `ogb` | `dataset=molhiv` (ogbg-molhiv loader and split) |
 | `mesh` | `trimesh`, `robust-laplacian` | `spectral=mesh_robust`, mesh I/O |
 | `wandb` | `wandb` | `logger=wandb` |
 
@@ -167,17 +170,17 @@ spectralPEBenchmark/
 │   ├── registry.py                # @register(kind, name), build(kind, cfg), available()
 │   ├── configs/                   # Hydra config groups (the CLI interface)
 │   │   ├── train.yaml             #   root config: defaults list, paths, train, trainer
-│   │   ├── dataset/               #   zinc, synthetic
+│   │   ├── dataset/               #   zinc, molhiv, pattern, cluster, synthetic
 │   │   ├── spectral/              #   graph_sym, graph_comb, mesh_cotan, mesh_robust, none
 │   │   ├── pe/                    #   lpe_node, lappe, none
 │   │   ├── model/                 #   san
 │   │   ├── fidelity/              #   none, san_code, san_paper
-│   │   ├── experiment/            #   san_zinc
+│   │   ├── experiment/            #   san_zinc, san_molhiv, san_pattern
 │   │   └── logger/                #   csv, wandb, none
 │   ├── dataset/
 │   │   ├── base.py                # DatasetBundle, DatasetInfo, InputSpec (the contract)
 │   │   ├── datamodule.py          # SpectralDataModule (builder + operator + cache + loaders)
-│   │   ├── graph/                 # zinc.py, synthetic.py
+│   │   ├── graph/                 # zinc.py, molhiv.py, sbm.py, synthetic.py
 │   │   └── mesh/                  # mesh dataset contract (builders: to do)
 │   ├── spectral/
 │   │   ├── base.py                # SpectralOperator, SpectralData, attach()
@@ -189,11 +192,11 @@ spectralPEBenchmark/
 │   │   └── lpe.py                 # NodeLPE (SAN), LapPE
 │   ├── models/
 │   │   ├── composite.py           # CompositeModel, build_model()
-│   │   ├── encoders.py            # categorical / continuous node encoders, EdgeEncoder
+│   │   ├── encoders.py            # categorical / multi-categorical / continuous, EdgeEncoder
 │   │   ├── heads.py               # MLPReadout
 │   │   └── backbones/
-│   │       └── san_transformer.py # SAN full-graph Transformer (dense port of the DGL code)
-│   ├── tasks/base.py              # GraphRegression, GraphClassification, NodeClassification
+│   │       └── san_transformer.py # SAN full-graph Transformer (sparse / dense port of the DGL code)
+│   ├── tasks/base.py              # regression, binary (ROC-AUC), classification, SBM tasks
 │   ├── training/
 │   │   ├── module.py              # BenchmarkModule (LightningModule)
 │   │   └── callbacks.py           # MinLRStopping, ComponentFreezer
@@ -268,6 +271,8 @@ class InputSpec:
     kind: "categorical" | "continuous"
     num_types: int | None      # categorical → embedding table
     dim: int | None            # continuous  → linear projection
+    # multi_categorical: num_types is a list, one embedding table per column, summed
+    # (OGB AtomEncoder / BondEncoder, Xavier init); fake edges get their own vector
 ```
 
 Models never import datasets. They only read `DatasetInfo` to size their input encoders
@@ -285,7 +290,10 @@ and output head.
 | Name | Builder | Description |
 |---|---|---|
 | `zinc` | `dataset/graph/zinc.py` | ZINC 12k subset (10k/1k/1k), constrained-solubility regression, MAE. 28 atom types, bond types {1,2,3} (type 0 is reserved for SAN's fake edges). Downloaded by PyG on first use. |
-| `synthetic` | `dataset/graph/synthetic.py` | Tiny random graphs, target = edges/nodes. Seeded, no download. Used for smoke tests and debugging. |
+| `molhiv` | `dataset/graph/molhiv.py` | ogbg-molhiv, 41,127 molecules, official scaffold split (32,901/4,113/4,113), 2–222 atoms, 3.5 % positives. Binary graph classification, ROC-AUC. 9 atom and 3 bond columns (`multi_categorical`). Needs the `ogb` extra; about 160 MB on disk. |
+| `pattern` | `dataset/graph/sbm.py` | SBM PATTERN (benchmarking-gnns), 10k/2k/2k graphs, 44–188 nodes, 2 classes, 3 node types, no edge features. Node classification, weighted accuracy. PyG `GNNBenchmarkDataset`; 88 MB download, about 2.6 GB on disk after processing. |
+| `cluster` | `dataset/graph/sbm.py` | SBM CLUSTER, 10k/1k/1k graphs, 6 classes, 7 node types. Same protocol as PATTERN (builder ready, not yet run). |
+| `synthetic` | `dataset/graph/synthetic.py` | Tiny random graphs, seeded, no download. `target=regression` (edges/nodes), `binary` (denser than the median) or `node` (degree above the graph mean), one per task type. Used for smoke tests and debugging. |
 
 **`SpectralDataModule`** (`dataset/datamodule.py`) is the `LightningDataModule` used by every
 run. It:
@@ -388,8 +396,14 @@ class PEEncoder(nn.Module, ABC):
 A PE encoder reads only the spectral fields and never the raw node features. That is
 what makes its weights reusable across backbones, datasets and domains.
 
-`random_sign_flip(eigvecs, batch, num_graphs)` multiplies each eigenvector by a random
-±1, **independently for every graph** in the batch. It is only active in training mode.
+`random_sign_flip(eigvecs, batch, num_graphs, mode)` multiplies each eigenvector by a
+random ±1, only in training mode. The `sign_flip` option of a PE selects the mode:
+
+| `sign_flip` | Mode | Used by |
+|---|---|---|
+| `false` / `none` | no flipping | SAN code on ZINC (draws the signs, never applies them) |
+| `true` / `graph` | an independent sign per graph and eigenvector | SAN paper, `fidelity=san_paper` |
+| `batch` | one sign per eigenvector, shared by the whole batch | SAN code on MOLHIV, PATTERN, CLUSTER |
 
 **`lpe_node`: SAN Learned Positional Encoding** (`pe/lpe.py`, `NodeLPE`):
 
@@ -480,12 +494,30 @@ branch entirely). The layer applies `O_h → residual → norm → FFN(d→2d→
 norm`. As in the original, edge features are **not** updated between layers.
 
 *Implementation.* The original uses DGL message passing on an explicit complete graph.
-Here each batch is turned into dense tensors `[B, n_max, n_max, d]` with
-`to_dense_batch`/`to_dense_adj`. This computes the same quantities, which a test checks
-against an edge-by-edge reimplementation of the DGL code, and it is fast on molecules.
-Memory is **O(B · n_max² · d)**, so large meshes will need a chunked or sparse variant
-(see `TODO.md`). Attention runs on the dense view, while BatchNorm/FFN run on the sparse
-`[N, d]` node tensor, so padding never reaches the norm statistics.
+Two equivalent implementations are available, chosen by `model.backbone.attention`:
+
+* **`sparse`** (default): the DGL computation on explicit pair lists. Real edges use
+  their own edge embedding. Every other ordered pair i ≠ j of the same graph is a fake
+  edge, generated per batch by `full_graph_pairs()` with O(pairs) indexing. Scores are
+  gathered per pair and aggregated with `index_add_`. Memory is **O(Σ_g n_g² · d)**.
+* **`dense`**: each batch padded to `[B, n_max, n_max, d]` with
+  `to_dense_batch`/`to_dense_adj`. Memory is **O(B · n_max² · d)**, and with unequal
+  graph sizes the padding dominates.
+
+Both give the same result. Tests check each against an edge-by-edge reimplementation of
+the DGL code, and against each other on a full model. `attention` is ignored by the
+checkpoint compatibility check, since the weights are identical. In both paths
+BatchNorm and the FFN run on the `[N, d]` node tensor, so padding never reaches the norm
+statistics. Both are still quadratic per graph, so large meshes need a different
+attention (see `TODO.md`).
+
+Measured on Apple M5 (MPS), training only, reference presets:
+
+| Preset | `sparse` | `dense` |
+|---|---|---|
+| `san_zinc` (batch 32) | 119 ms/batch, ~0.6 min/epoch, 1.1 GB | 209 ms/batch, ~1.1 min/epoch |
+| `san_pattern` (batch 16) | 604 ms/batch, ~6.3 min/epoch, 5.2 GB | 1037 ms/batch, ~10.8 min/epoch |
+| `san_molhiv` (batch 64, 2–222 atoms) | 373 ms/batch, ~3.2 min/epoch, 3.3 GB | out of memory (> 20 GB) |
 
 | Parameter | Default (ZINC) | SAN name |
 |---|---|---|
@@ -509,13 +541,31 @@ domain) register their own `model` entry with the constructor signature
 ### 3.9 Tasks
 
 `tasks/base.py`. A task defines the prediction level, target extraction, loss, metrics,
-and the metric monitored for model selection (default `val/loss`, minimized).
+and two monitored quantities, as in SAN / benchmarking-gnns:
 
-| Name | Level | Loss | Metric | Examples |
-|---|---|---|---|---|
-| `graph_regression` | graph | L1 | MAE | ZINC |
-| `graph_classification` | graph | cross-entropy | accuracy | shape classification (SHREC'11, ModelNet) |
-| `node_classification` | node | cross-entropy | accuracy | PATTERN, CLUSTER, mesh segmentation |
+* `monitor` / `mode`: **model selection**, the checkpoint tested at the end. SAN reports
+  the test metric at the epoch of the best *validation metric*;
+* `scheduler_monitor`: what ReduceLROnPlateau watches, the **validation loss** for every
+  task (SAN steps its scheduler on `val_loss` for all datasets).
+
+| Name | Level | Loss | Metric | Selection | Examples |
+|---|---|---|---|---|---|
+| `graph_regression` | graph | L1 | MAE | `val/loss` min (= val MAE) | ZINC |
+| `graph_binary_classification` | graph | BCE on one logit | ROC-AUC | `val/rocauc` max | ogbg-molhiv |
+| `graph_classification` | graph | cross-entropy | accuracy | `val/acc` max | shape classification (SHREC'11, ModelNet) |
+| `node_classification` | node | cross-entropy | accuracy | `val/acc` max | mesh segmentation |
+| `sbm_node_classification` | node | class-weighted cross-entropy | weighted accuracy | `val/acc` max | PATTERN, CLUSTER |
+
+Notes on fidelity:
+
+* **MOLHIV**: SAN puts a sigmoid in the model and uses `BCELoss`; `BCEWithLogits` on the
+  logit is the same loss, computed stably. ROC-AUC over the whole split equals the OGB
+  evaluator for this single-task dataset (tested against `sklearn.roc_auc_score`).
+* **PATTERN / CLUSTER**: the loss weights each class by `(V − |c|) / V` within the batch,
+  and the accuracy is benchmarking-gnns' `accuracy_SBM` (mean per-class recall) computed
+  **per batch and averaged over batches**, so it depends on the batch size, as in the
+  original. Both are tested against literal copies of the reference code. Values are in
+  [0, 1]; the papers report percent.
 
 The task defaults to `DatasetInfo.task` and can be overridden with `task=<name>`.
 
@@ -524,7 +574,7 @@ The task defaults to `DatasetInfo.task` and can be overridden with `task=<name>`
 **`BenchmarkModule`** (`training/module.py`) wraps any model and any task:
 
 * logs `{train,val,test}/loss` and the task metrics per epoch;
-* uses **Adam** (`lr`, `weight_decay`) and **ReduceLROnPlateau** on the monitored metric
+* uses **Adam** (`lr`, `weight_decay`) and **ReduceLROnPlateau** on the validation loss
   (`lr_reduce_factor`, `lr_patience`), as in SAN and benchmarking-gnns;
 * gives all parameters to the optimizer, including frozen ones (they get no gradient
   while frozen and resume training when unfrozen).
@@ -536,7 +586,8 @@ The task defaults to `DatasetInfo.task` and can be overridden with `task=<name>`
 * `ComponentFreezer`: freezes components permanently (`freeze: true`) or for the first
   *N* epochs (`freeze: N`). Frozen components are also put in **eval mode**, so dropout
   and BatchNorm statistics of a pretrained component are left untouched;
-* `ModelCheckpoint` saves `checkpoints/best.ckpt` (by `val/loss`) and `last.ckpt`;
+* `ModelCheckpoint` saves `checkpoints/best.ckpt` (by the task's `monitor`: `val/loss`,
+  `val/rocauc` or `val/acc`) and `last.ckpt`;
 * `LearningRateMonitor` is active whenever a logger is.
 
 **`spebench train`** (`cli/train.py::run`) does the following:
@@ -547,7 +598,7 @@ The task defaults to `DatasetInfo.task` and can be overridden with `task=<name>`
 3. load any requested pretrained components and build the freeze schedule;
 4. `trainer.fit` (stops at `max_epochs`, `max_time` (24 h default), or `min_lr`);
 5. `trainer.test` on the **best validation checkpoint**. This matches SAN, which reports
-   the test MAE at the epoch of best validation MAE;
+   the test metric at the epoch of the best validation metric (MAE, ROC-AUC, accuracy);
 6. export `components.pt` (with the best weights) and write `results.json`.
 
 ### 3.11 Checkpoints, metadata and the model zoo
@@ -650,12 +701,12 @@ defaults:
 
 | Group | Options | Selects |
 |---|---|---|
-| `dataset` | `zinc`, `synthetic` | dataset builder and its arguments |
+| `dataset` | `zinc`, `molhiv`, `pattern`, `cluster`, `synthetic` | dataset builder and its arguments |
 | `spectral` | `graph_sym`, `graph_comb`, `mesh_cotan`, `mesh_robust`, `none` | spectral operator |
 | `pe` | `lpe_node`, `lappe`, `none` | PE encoder |
 | `model` | `san` | model, backbone and head |
 | `fidelity` | `none`, `san_code`, `san_paper` | presets that change several groups at once (§4) |
-| `experiment` | `san_zinc` | complete, named setups (reference hyper-parameters) |
+| `experiment` | `san_zinc`, `san_molhiv`, `san_pattern` | complete, named setups (reference hyper-parameters) |
 | `logger` | `csv`, `wandb`, `none` | experiment logging |
 
 **Top-level keys:**
@@ -687,6 +738,12 @@ eigenpairs computed: `spectral.k=16` changes both. `model.backbone.out_dim` is
 therefore set keys in any group. An experiment can also replace group choices with
 `override /group: option`.
 
+**`reference` keys.** A config node may carry a `reference:` block with notes about the
+original implementation. It is never passed to the constructor (`RESERVED_KEYS`), but
+presets can read it. Example: each dataset states how the SAN code flips eigenvector
+signs on it (`dataset.reference.san_sign_flip`), and `fidelity=san_code` uses that value,
+so one fidelity preset is correct on every dataset.
+
 **Output directories:**
 
 * single run: `outputs/<dataset>/<model.label>-<pe>/<YYYY-MM-DD_HH-MM-SS>/`
@@ -697,8 +754,8 @@ therefore set keys in any group. An experiment can also replace group choices wi
 ## 4. SAN in this framework
 
 `model=san` is the composite model with the `san_transformer` backbone, `pe=lpe_node`,
-`pe_combine=concat` and `readout=sum`. `experiment=san_zinc` reproduces
-`configs/ZINC/optimized` of the original repository:
+`pe_combine=concat` and `readout=sum`. Three presets reproduce the `configs/*/optimized`
+files of the original repository. `experiment=san_zinc`:
 
 | | Value |
 |---|---|
@@ -709,18 +766,36 @@ therefore set keys in any group. An experiment can also replace group choices wi
 | Original seeds | 41, 55, 13, 88 |
 | Parameters | 454,697, equal to a hand count of the original modules |
 
+`experiment=san_molhiv` and `experiment=san_pattern`:
+
+| | `san_molhiv` (`configs/MOLHIV/optimized`) | `san_pattern` (`configs/PATTERN/optimized`) |
+|---|---|---|
+| Task | graph binary classification, ROC-AUC | node classification, weighted accuracy |
+| Laplacian | `sym`, *k* = 10 | `sym`, *k* = 10 |
+| LPE | dim 16, 3 layers, 4 heads | dim 16, 3 layers, 4 heads |
+| Transformer | 10 layers, d = 64, 4 heads, γ = 1e-6, dropout 0.01 | 4 layers, d = 80, 10 heads, γ = 1e-2, no dropout |
+| Readout | sum | none (node level) |
+| Input encoders | OGB atom (9 columns) / bond (3 columns) embeddings summed, separate fake-edge vector | `Embedding(3, d − 16)`; edges type 1, fake edges type 0 |
+| Optimization | lr 1e-4, batch 64, ReduceLROnPlateau(0.5, 20), stop at lr < 1e-5 | lr 5e-4, batch 16, ReduceLROnPlateau(0.5, 10), stop at lr < 1e-6 |
+| Reported | 77.85 ± 0.247 % ROC-AUC (10 runs, *same* seed 41) | 86.581 ± 0.037 % (seeds 41, 55, 13, 88) |
+| Parameters | 714,817 | 520,518 |
+
+The input encoders match the original modules' parameter counts exactly; the PE,
+backbone and head are the same modules as on ZINC, whose count matches the original.
+
 **Fidelity.** The public implementation and the paper disagree in ways that matter.
 `fidelity` selects which one to follow:
 
-| | `san_code` (default of `experiment=san_zinc`) | `san_paper` |
+| | `san_code` (default of every `san_*` preset) | `san_paper` |
 |---|---|---|
-| Eigenvectors | L2-normalized per **node row** (`F.normalize(EigVecs, p=2, dim=1)` in `data/molecules.py`) | unit-norm eigenvectors from the solver |
-| Random sign flipping | **off**: computed in `train_ZINC_graph_regression.py` but never applied | **on**, independently per graph |
+| Eigenvectors | L2-normalized per **node row** (`F.normalize(EigVecs, p=2, dim=1)` in every `data/*.py`) | unit-norm eigenvectors from the solver |
+| Random sign flipping | as the code does it on that dataset (`dataset.reference.san_sign_flip`): **off** on ZINC (computed in `train_ZINC_graph_regression.py` but never applied); **one sign per batch** on MOLHIV and PATTERN/CLUSTER | **on**, independently per graph |
 | LPE combination | concatenated (`d − k` node embedding) | concatenated (paper §3) |
 
 ```bash
 spebench train experiment=san_zinc                       # = fidelity=san_code
 spebench train experiment=san_zinc fidelity=san_paper
+spebench train experiment=san_pattern fidelity=san_paper
 ```
 
 Because `eigvec_norm` is part of the spectral configuration, the two fidelities use
@@ -746,6 +821,10 @@ are Hydra overrides.
 spebench train dataset=zinc spectral=graph_sym pe=lpe_node model=san
 spebench train experiment=san_zinc
 spebench train experiment=san_zinc fidelity=san_paper
+spebench train experiment=san_molhiv                 # needs the ogb extra
+spebench train experiment=san_pattern
+spebench train experiment=san_pattern dataset=cluster   # PATTERN hyper-parameters on CLUSTER
+spebench train dataset=synthetic dataset.target=node    # node-level smoke test
 
 # change values
 spebench train experiment=san_zinc spectral.k=16                  # also changes pe.k
@@ -777,6 +856,7 @@ spebench train ... pe.pretrained=zoo:x pe.pretrained_strict=false
 
 # sweeps (Hydra multirun): the cartesian product of comma-separated values
 spebench train -m experiment=san_zinc seed=41,55,13,88
+spebench train -m experiment=san_zinc,san_molhiv,san_pattern seed=41,55,13,88   # all three tasks
 spebench train -m experiment=san_zinc pe=lpe_node,lappe fidelity=san_code,san_paper
 ```
 
@@ -800,9 +880,12 @@ overrides as `train`; only `dataset`, `spectral` and `paths` matter.
 spebench precompute experiment=san_zinc
 spebench precompute experiment=san_zinc fidelity=san_paper   # the other eigvec_norm
 spebench precompute dataset=zinc spectral=graph_comb spectral.k=32
+spebench precompute experiment=san_molhiv
+spebench precompute experiment=san_pattern
 ```
 
-ZINC: about 50 s including the download, about 17 MB of cache.
+ZINC: about 50 s including the download, about 17 MB of cache. Spectra only (data
+already downloaded) on Apple M5: PATTERN 18 s / 71 MB, MOLHIV 16 s / 61 MB.
 
 ### `spebench evaluate <run_dir> [options]`
 
@@ -887,7 +970,18 @@ spebench train -m experiment=san_zinc seed=41,55,13,88
 spebench train -m experiment=san_zinc fidelity=san_paper seed=41,55,13,88
 ```
 
-On an Apple M5 (MPS) an epoch takes about 70 s, so a full run belongs on a CUDA GPU.
+On an Apple M5 (MPS) a ZINC training epoch takes about 0.6 min (PATTERN ~6 min, MOLHIV
+~3 min; see §4). Up to 1000 epochs per run, so full runs belong on a CUDA GPU.
+
+**The three thesis benchmarks (ZINC, ogbg-molhiv, PATTERN), SAN, both fidelities.**
+Graph regression, graph binary classification and node classification:
+
+```bash
+uv pip install -e ".[ogb]"
+spebench precompute experiment=san_molhiv && spebench precompute experiment=san_pattern
+spebench train -m experiment=san_zinc,san_molhiv,san_pattern seed=41,55,13,88
+spebench train -m experiment=san_zinc,san_molhiv,san_pattern fidelity=san_paper seed=41,55,13,88
+```
 
 **Publish a trained model to the zoo and reuse its PE.**
 
@@ -996,11 +1090,12 @@ Register it as `"task"`.
 | File | What it checks |
 |---|---|
 | `tests/test_spectral.py` | path-graph spectrum in closed form; dense vs. sparse solvers for `sym`/`rw`/`comb`; SAN row normalization; NaN padding layout; cotangent LBO on a unit-area icosphere (λ = l(l+1)·4π, multiplicities 1/3/5, M-orthonormality); dense vs. sparse mesh solver; cache round-trip and key separation |
-| `tests/test_models.py` | dense SAN attention vs. an edge-by-edge reimplementation of the original DGL code; predictions independent of batch composition; ZINC parameter count; LPE ignores padded frequencies; sign flipping only in training |
+| `tests/test_models.py` | dense and sparse SAN attention vs. an edge-by-edge reimplementation of the original DGL code; sparse = dense on a full model; `full_graph_pairs` (with excluded edges); predictions independent of batch composition; ZINC parameter count; LPE ignores padded frequencies; sign flipping only in training; `none`/`graph`/`batch` sign-flip modes; multi-categorical encoders (incl. graphs without edges) |
+| `tests/test_tasks.py` | SBM weighted loss and `accuracy_SBM` vs. literal copies of the SAN / benchmarking-gnns code; batch-averaged accuracy; MOLHIV BCE = SAN's sigmoid + `BCELoss`, ROC-AUC = `sklearn.roc_auc_score` (the OGB evaluator) |
 | `tests/test_checkpoints.py` | export/load round-trip; refusal (and opt-in override) on an `eigvec_norm` mismatch; SAN DGL converter on a state dict with the original key names; zoo `add`/`resolve`/`todo` |
-| `tests/test_train_smoke.py` | full Hydra → train → test → export on `synthetic`; reloading a frozen PE leaves its weights unchanged; experiment and fidelity presets compose correctly |
+| `tests/test_train_smoke.py` | full Hydra → train → test → export on `synthetic`, for regression, binary graph classification and SBM node classification; reloading a frozen PE leaves its weights unchanged; all experiment and fidelity presets compose correctly (incl. the per-dataset `san_code` sign flip); CLI multirun |
 
-The tests need no network access and no GPU, and run in about 2 seconds.
+The tests need no network access and no GPU (33 tests).
 
 ---
 

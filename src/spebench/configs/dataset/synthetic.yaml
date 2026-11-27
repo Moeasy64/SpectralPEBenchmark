@@ -4,3 +4,4 @@ num_graphs: 64
 min_nodes: 4
 max_nodes: 16
 seed: 0
+target: regression   # regression | binary | node (one per task type)

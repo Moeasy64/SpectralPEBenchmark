@@ -18,7 +18,8 @@ class BenchmarkModule(L.LightningModule):
         model: any ``nn.Module`` mapping a PyG batch to predictions.
         task: loss / metrics / target extraction.
         optim: ``lr``, ``weight_decay``, ``lr_reduce_factor``, ``lr_patience`` (Adam +
-            ReduceLROnPlateau on the monitored metric, as in SAN / benchmarking-gnns).
+            ReduceLROnPlateau on ``task.scheduler_monitor``, the validation loss, as in
+            SAN / benchmarking-gnns).
         meta: run metadata stored in the Lightning checkpoint hparams.
     """
 
@@ -68,11 +69,11 @@ class BenchmarkModule(L.LightningModule):
         )
         sched = torch.optim.lr_scheduler.ReduceLROnPlateau(
             opt,
-            mode=self.task.mode,
+            mode="min",  # scheduler_monitor is a loss
             factor=self.optim.get("lr_reduce_factor", 0.5),
             patience=self.optim.get("lr_patience", 25),
         )
         return {
             "optimizer": opt,
-            "lr_scheduler": {"scheduler": sched, "monitor": self.task.monitor, "interval": "epoch"},
+            "lr_scheduler": {"scheduler": sched, "monitor": self.task.scheduler_monitor, "interval": "epoch"},
         }

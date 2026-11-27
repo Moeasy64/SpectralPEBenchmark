@@ -15,9 +15,18 @@ O_h -> residual -> norm -> FFN(2x) -> residual -> norm; edge features are *not*
 updated between layers (``return h, e`` in the reference).
 
 Implementation note: the reference uses DGL message passing on an explicit complete
-graph. Here each batch is densified to [B, n_max, n_max], which computes the same
-quantities and is fast for molecule-sized graphs. Memory is O(B * n_max^2 * hidden),
-so large meshes will need a chunked or sparse variant (see TODO.md).
+graph. Two equivalent implementations are available (``attention``):
+
+``sparse`` (default)
+    attention over the list of node pairs of each graph, like the DGL complete graph:
+    real edges carry their own edge embedding, every other ordered pair i != j of the
+    same graph is a fake edge. Memory O(sum_g n_g^2 * hidden).
+``dense``
+    each batch padded to [B, n_max, n_max]. Memory O(B * n_max^2 * hidden): with
+    unequal graph sizes (ogbg-molhiv: 2-222 atoms) the padding dominates and a batch of
+    64 needs > 20 GB, where ``sparse`` needs a few hundred MB.
+
+Both are quadratic per graph; large meshes need a different attention (see TODO.md).
 
 Parameter names mirror the reference so original weights map 1:1.
 """
@@ -32,6 +41,33 @@ from torch import Tensor, nn
 from torch_geometric.utils import to_dense_adj, to_dense_batch
 
 from spebench.registry import register
+
+ATTENTION = ("sparse", "dense")
+
+
+def full_graph_pairs(
+    batch: Tensor, num_graphs: int, exclude: Tensor | None = None
+) -> tuple[Tensor, Tensor]:
+    """All ordered pairs (src -> dst), src != dst, of nodes in the same graph.
+
+    ``batch`` must be sorted (PyG batches are). Pairs listed in ``exclude`` ([2, E],
+    rows src / dst, e.g. the real edges) are left out; this uses direct indexing, O(P)
+    memory (``torch.isin`` on MPS compares all P x E pairs). Returns ``(src, dst)``.
+    """
+    dev = batch.device
+    counts = torch.bincount(batch, minlength=num_graphs)
+    ptr = torch.cumsum(counts, 0) - counts                 # first node of each graph
+    per_dst = counts[batch]                                # pairs ending at each node
+    block = torch.cumsum(per_dst, 0) - per_dst             # first pair of each dst
+    total = int(per_dst.sum())
+    dst = torch.repeat_interleave(torch.arange(batch.numel(), device=dev), per_dst, output_size=total)
+    pos = torch.arange(total, device=dev) - torch.repeat_interleave(block, per_dst, output_size=total)
+    src = ptr[batch[dst]] + pos
+    keep = src != dst
+    if exclude is not None and exclude.numel():
+        e_src, e_dst = exclude
+        keep[block[e_dst] + e_src - ptr[batch[e_src]]] = False
+    return src[keep], dst[keep]
 
 
 class MultiHeadAttentionLayer(nn.Module):
@@ -87,6 +123,47 @@ class MultiHeadAttentionLayer(nn.Module):
         out = wv / (z + 1e-6)
         return out.reshape(*out.shape[:2], -1)
 
+    def forward_sparse(
+        self,
+        h: Tensor,
+        edge_index: Tensor,
+        e: Tensor,
+        e_fake: Tensor,
+        fake_src: Tensor | None,
+        fake_dst: Tensor | None,
+    ) -> Tensor:
+        """Same attention on explicit pair lists (the DGL computation).
+
+        Args:
+            h:          [N, D]  node features
+            edge_index: [2, E]  real edges (src, dst)
+            e:          [E, D]  real edge embeddings
+            e_fake:     [D]     fake edge embedding (shared by all fake pairs)
+            fake_src, fake_dst: [P] fake pairs (ordered pairs i != j of the same graph
+                that are not real edges); ``None`` when ``full_graph`` is off.
+        Returns:
+            [N, H * out_dim]
+        """
+        scale = math.sqrt(self.out_dim)
+        q, k, v = self._heads(self.Q(h)), self._heads(self.K(h)), self._heads(self.V(h))
+        src, dst = edge_index
+        s = (k[src] * q[dst] * self._heads(self.E(e))).sum(-1) / scale     # [E, H]
+        w = torch.exp(s.clamp(-5, 5))
+        if self.full_graph:
+            w = w / (self.gamma + 1)
+        wv = torch.zeros_like(v).index_add_(0, dst, w.unsqueeze(-1) * v[src])
+        z = torch.zeros(h.size(0), self.num_heads, device=h.device, dtype=h.dtype)
+        z = z.index_add_(0, dst, w)
+        if self.full_graph and fake_src is not None and fake_src.numel():
+            q2, k2 = self._heads(self.Q_2(h)), self._heads(self.K_2(h))
+            e2 = self._heads(self.E_2(e_fake))                              # [H, d]
+            s2 = (k2[fake_src] * q2[fake_dst] * e2).sum(-1) / scale         # [P, H]
+            w2 = self.gamma * torch.exp(s2.clamp(-5, 5)) / (self.gamma + 1)
+            wv = wv.index_add_(0, fake_dst, w2.unsqueeze(-1) * v[fake_src])
+            z = z.index_add_(0, fake_dst, w2)
+        out = wv / (z.unsqueeze(-1) + 1e-6)
+        return out.reshape(h.size(0), -1)
+
 
 class GraphTransformerLayer(nn.Module):
     def __init__(
@@ -130,13 +207,18 @@ class GraphTransformerLayer(nn.Module):
             h = getattr(self, f"batch_norm{idx}_h")(h)
         return h
 
-    def forward(
-        self, h: Tensor, batch: Tensor, e: Tensor, real: Tensor, node_mask: Tensor
-    ) -> Tensor:
-        """``h`` is sparse [N, D]; attention runs on the dense view, norms on real nodes."""
+    def forward(self, h: Tensor, batch: Tensor, ctx: dict[str, Tensor | None]) -> Tensor:
+        """``h`` is [N, D]; ``ctx`` holds the per-batch structure built once by
+        ``SANTransformer`` (dense masks or pair lists, depending on ``attention``)."""
         h_in1 = h
-        h_dense, _ = to_dense_batch(h, batch, max_num_nodes=node_mask.size(1))
-        h = self.attention(h_dense, e, real, node_mask)[node_mask]
+        if "node_mask" in ctx:  # dense
+            node_mask = ctx["node_mask"]
+            h_dense, _ = to_dense_batch(h, batch, max_num_nodes=node_mask.size(1))
+            h = self.attention(h_dense, ctx["e"], ctx["real"], node_mask)[node_mask]
+        else:
+            h = self.attention.forward_sparse(
+                h, ctx["edge_index"], ctx["e"], ctx["e_fake"], ctx["fake_src"], ctx["fake_dst"]
+            )
         h = F.dropout(h, self.dropout, training=self.training)
         h = self.O_h(h)
         if self.residual:
@@ -158,6 +240,8 @@ class SANTransformer(nn.Module):
         hidden_dim (GT_hidden_dim), out_dim (GT_out_dim), layers (GT_layers),
         heads (GT_n_heads), gamma, full_graph, dropout, layer_norm, batch_norm,
         residual, use_bias.
+    ``attention``: ``sparse`` (pair lists, default) or ``dense`` (padded batch); same
+    parameters and same result, different memory profile (see module docstring).
     """
 
     def __init__(
@@ -173,8 +257,13 @@ class SANTransformer(nn.Module):
         batch_norm: bool = True,
         residual: bool = True,
         use_bias: bool = False,
+        attention: str = "sparse",
     ) -> None:
         super().__init__()
+        if attention not in ATTENTION:
+            raise ValueError(f"attention must be one of {ATTENTION}")
+        self.attention = attention
+        self.full_graph = full_graph
         out_dim = out_dim or hidden_dim
         self.hidden_dim = hidden_dim
         self.out_dim = out_dim
@@ -200,12 +289,28 @@ class SANTransformer(nn.Module):
         fake_edge_emb: Tensor,
         batch: Tensor,
     ) -> Tensor:
+        ctx = (self._dense_ctx if self.attention == "dense" else self._sparse_ctx)(
+            h, edge_index, edge_emb, fake_edge_emb, batch
+        )
+        for layer in self.layers:
+            h = layer(h, batch, ctx)
+        return h
+
+    def _dense_ctx(self, h, edge_index, edge_emb, fake_edge_emb, batch):
         _, node_mask = to_dense_batch(h, batch)
         n = node_mask.size(1)
         # to_dense_adj is indexed [b, src, dst]; transpose to [b, dst, src] (= [b, i, j])
         real = to_dense_adj(edge_index, batch, max_num_nodes=n).transpose(1, 2) > 0
         e = to_dense_adj(edge_index, batch, edge_attr=edge_emb, max_num_nodes=n).transpose(1, 2)
         e = torch.where(real.unsqueeze(-1), e, fake_edge_emb.view(1, 1, 1, -1))
-        for layer in self.layers:
-            h = layer(h, batch, e, real, node_mask)
-        return h
+        return {"node_mask": node_mask, "real": real, "e": e}
+
+    def _sparse_ctx(self, h, edge_index, edge_emb, fake_edge_emb, batch):
+        fake_src = fake_dst = None
+        if self.full_graph:
+            num_graphs = int(batch.max()) + 1 if batch.numel() else 0
+            fake_src, fake_dst = full_graph_pairs(batch, num_graphs, exclude=edge_index)
+        return {
+            "edge_index": edge_index, "e": edge_emb, "e_fake": fake_edge_emb,
+            "fake_src": fake_src, "fake_dst": fake_dst,
+        }

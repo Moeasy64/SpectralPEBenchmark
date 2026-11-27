@@ -26,7 +26,8 @@ KINDS = ("model", "backbone", "pe", "encoder", "head", "dataset", "spectral", "t
 _REGISTRY: dict[str, dict[str, Callable[..., Any]]] = defaultdict(dict)
 
 # Config keys consumed by the framework itself, never forwarded to constructors.
-RESERVED_KEYS = {"name", "label", "pretrained", "freeze", "pretrained_strict"}
+# "reference": notes about the original implementation (read by the fidelity presets)
+RESERVED_KEYS = {"name", "label", "pretrained", "freeze", "pretrained_strict", "reference"}
 
 
 def register(kind: str, name: str) -> Callable[[Callable[..., Any]], Callable[..., Any]]:

@@ -38,6 +38,7 @@ IGNORED_KEYS = frozenset(
         "solver",
         "sparse_threshold",
         "dense_threshold",
+        "attention",  # sparse / dense implementation of the same SAN attention
     }
 )
 

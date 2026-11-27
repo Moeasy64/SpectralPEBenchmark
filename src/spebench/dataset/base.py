@@ -26,11 +26,13 @@ class InputSpec:
     """How a node or edge input is represented.
 
     ``categorical``: integer ids in ``[0, num_types)`` -> embedding table.
+    ``multi_categorical``: ``[*, C]`` integer columns, column c in ``[0, num_types[c])``
+        -> one table per column, embeddings summed (OGB AtomEncoder / BondEncoder).
     ``continuous``: float features of size ``dim`` -> linear projection.
     """
 
-    kind: Literal["categorical", "continuous"]
-    num_types: int | None = None
+    kind: Literal["categorical", "multi_categorical", "continuous"]
+    num_types: int | list[int] | None = None
     dim: int | None = None
 
 

@@ -85,6 +85,55 @@ def test_dense_attention_matches_reference():
     torch.testing.assert_close(out, ref, atol=1e-5, rtol=1e-4)
 
 
+def test_sparse_attention_matches_reference():
+    from spebench.models.backbones.san_transformer import full_graph_pairs
+
+    torch.manual_seed(2)
+    D, H = 8, 2
+    layer = MultiHeadAttentionLayer(0.3, D, D // H, H, full_graph=True, use_bias=False).eval()
+    graphs = [random_graph(n) for n in (5, 1, 3, 7)]
+    batch = Batch.from_data_list(graphs)
+    h = torch.randn(batch.num_nodes, D)
+    e_real = torch.randn(batch.edge_index.size(1), D)
+    e_fake = torch.randn(D)
+    src, dst = full_graph_pairs(batch.batch, len(graphs), exclude=batch.edge_index)
+    out = layer.forward_sparse(h, batch.edge_index, e_real, e_fake, src, dst)
+    ref = torch.cat([
+        reference_attention(
+            layer, h[batch.batch == i],
+            batch.edge_index[:, batch.batch[batch.edge_index[0]] == i] - batch.ptr[i],
+            e_real[batch.batch[batch.edge_index[0]] == i], e_fake,
+        )
+        for i in range(len(graphs))
+    ])
+    torch.testing.assert_close(out, ref, atol=1e-5, rtol=1e-4)
+
+
+def test_full_graph_pairs():
+    from spebench.models.backbones.san_transformer import full_graph_pairs
+
+    batch = torch.tensor([0, 0, 0, 1, 2, 2])
+    src, dst = full_graph_pairs(batch, 3)
+    got = set(zip(src.tolist(), dst.tolist()))
+    want = {(a, b) for a in range(6) for b in range(6) if a != b and batch[a] == batch[b]}
+    assert got == want and len(src) == len(want)
+    real = torch.tensor([[0, 1, 4], [1, 0, 5]])  # src row, dst row
+    src, dst = full_graph_pairs(batch, 3, exclude=real)
+    assert set(zip(src.tolist(), dst.tolist())) == want - {(0, 1), (1, 0), (4, 5)}
+
+
+def test_sparse_and_dense_models_agree():
+    import copy
+
+    sparse = build_model(SAN_CFG, PE_CFG, INFO, level="graph").eval()
+    cfg = copy.deepcopy(SAN_CFG)
+    cfg["backbone"]["attention"] = "dense"
+    dense = build_model(cfg, PE_CFG, INFO, level="graph").eval()
+    dense.load_state_dict(sparse.state_dict())
+    b = Batch.from_data_list([random_graph(n) for n in (4, 9, 2, 6)])
+    torch.testing.assert_close(sparse(b), dense(b), atol=1e-5, rtol=1e-4)
+
+
 def test_predictions_independent_of_batch_composition():
     model = build_model(SAN_CFG, PE_CFG, INFO, level="graph").eval()
     graphs = [random_graph(n) for n in (4, 9, 2, 6)]
@@ -124,3 +173,35 @@ def test_sign_flip_only_in_training():
     lpe.train()
     outs = [lpe(g) for _ in range(5)]
     assert any(not torch.allclose(outs[0], o) for o in outs[1:])
+
+
+def test_sign_flip_modes():
+    from spebench.pe.base import random_sign_flip, sign_flip_mode
+
+    assert sign_flip_mode(True) == "graph" and sign_flip_mode(False) == "none"
+    assert sign_flip_mode("batch") == "batch"
+    torch.manual_seed(0)
+    v = torch.ones(6, 4)
+    batch = torch.tensor([0, 0, 0, 1, 1, 1])
+    # batch mode: every node of every graph gets the same sign per eigenvector
+    for _ in range(5):
+        out = random_sign_flip(v, batch, 2, "batch")
+        assert (out == out[0]).all()
+    # graph mode: signs differ between graphs at least once, constant within a graph
+    outs = [random_sign_flip(v, batch, 2, "graph") for _ in range(20)]
+    assert all((o[:3] == o[0]).all() and (o[3:] == o[3]).all() for o in outs)
+    assert any(not torch.equal(o[0], o[3]) for o in outs)
+    assert torch.equal(random_sign_flip(v, batch, 2, "none"), v)
+
+
+def test_multi_categorical_encoders():
+    from spebench.models.encoders import EdgeEncoder, MultiCategoricalEncoder
+
+    enc = MultiCategoricalEncoder([5, 3], dim=4)
+    x = torch.tensor([[1, 2], [4, 0]])
+    expected = enc.embeddings[0].weight[x[:, 0]] + enc.embeddings[1].weight[x[:, 1]]
+    torch.testing.assert_close(enc(x), expected)
+    edge = EdgeEncoder(InputSpec("multi_categorical", num_types=[5, 6, 2]), dim=8)
+    assert edge(torch.zeros(3, 3, dtype=torch.long), 3, torch.device("cpu")).shape == (3, 8)
+    assert edge(torch.zeros(0, 3, dtype=torch.long), 0, torch.device("cpu")).shape == (0, 8)
+    assert edge.fake().shape == (8,)

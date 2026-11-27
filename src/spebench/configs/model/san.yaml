@@ -18,6 +18,7 @@ backbone:
   batch_norm: true
   residual: true
   use_bias: false
+  attention: sparse     # sparse (per-graph pair lists) | dense (padded batch); same result
   pretrained: null
   freeze: false
   pretrained_strict: true

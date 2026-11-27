@@ -1,0 +1,6 @@
+# ogbg-molhiv (32,901/4,113/4,113, scaffold split), binary graph classification, ROC-AUC.
+# Needs the ogb extra: uv pip install -e ".[ogb]"
+name: molhiv
+root: ${paths.dataset_dir}
+reference:
+  san_sign_flip: batch   # train/train_molhiv.py: one sign per eigenvector per batch

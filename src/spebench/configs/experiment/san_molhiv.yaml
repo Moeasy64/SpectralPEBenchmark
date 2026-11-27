@@ -1,0 +1,35 @@
+# @package _global_
+# SAN node-LPE on ogbg-molhiv, hyper-parameters of configs/MOLHIV/optimized
+# (reported test ROC-AUC 77.85 +- 0.247 %, full graph, gamma 1e-6).
+# The paper reports 10 runs with the *same* seed 41 (only GPU non-determinism differs);
+# different seeds are the better protocol: spebench train -m experiment=san_molhiv seed=41,55,13,88
+defaults:
+  - override /dataset: molhiv
+  - override /spectral: graph_sym
+  - override /pe: lpe_node
+  - override /model: san
+  - override /fidelity: san_code
+
+seed: 41
+spectral:
+  k: 10            # m
+pe:
+  dim: 16          # LPE_dim
+  layers: 3        # LPE_layers
+  heads: 4         # LPE_n_heads
+model:
+  hidden_dim: 64   # GT_hidden_dim = GT_out_dim
+  readout: sum
+  backbone:
+    layers: 10
+    heads: 4
+    gamma: 1.0e-6
+    dropout: 0.01
+train:
+  batch_size: 64
+  max_epochs: 1000
+  lr: 1.0e-4
+  weight_decay: 0.0
+  lr_reduce_factor: 0.5
+  lr_patience: 20
+  min_lr: 1.0e-5
