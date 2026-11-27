@@ -5,7 +5,7 @@ from __future__ import annotations
 import torch
 from torch import Tensor, nn
 
-from spebench.data.base import InputSpec
+from spebench.dataset.base import InputSpec
 
 
 class CategoricalEncoder(nn.Module):

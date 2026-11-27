@@ -18,7 +18,7 @@ task: null            # null = the dataset's default task (DatasetInfo.task)
 
 paths:
   root: ${oc.env:SPEBENCH_ROOT,${hydra:runtime.cwd}}
-  data_dir: ${paths.root}/data
+  dataset_dir: ${paths.root}/dataset
   cache_dir: ${paths.root}/cache
   zoo_dir: ${paths.root}/zoo
 

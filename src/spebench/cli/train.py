@@ -16,7 +16,7 @@ from spebench import registry
 from spebench.checkpoints import export_components, load_component
 from spebench.checkpoints.meta import component_meta
 from spebench.checkpoints.zoo import resolve
-from spebench.data.datamodule import SpectralDataModule
+from spebench.dataset.datamodule import SpectralDataModule
 from spebench.models import build_model
 from spebench.training import BenchmarkModule, ComponentFreezer, MinLRStopping
 

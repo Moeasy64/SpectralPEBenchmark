@@ -1,4 +1,4 @@
 # ZINC 12k subset (10k/1k/1k), graph regression, MAE.
 name: zinc
-root: ${paths.data_dir}
+root: ${paths.dataset_dir}
 subset: true

@@ -6,7 +6,7 @@ import torch
 from spebench.checkpoints import IncompatibleComponent, export_components, load_component, zoo
 from spebench.checkpoints.converters import san_dgl
 from spebench.checkpoints.meta import component_meta
-from spebench.data.base import DatasetInfo, InputSpec
+from spebench.dataset.base import DatasetInfo, InputSpec
 from spebench.models import build_model
 
 ZINC = DatasetInfo(

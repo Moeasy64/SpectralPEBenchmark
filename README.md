@@ -174,7 +174,7 @@ spectralPEBenchmark/
 │   │   ├── fidelity/              #   none, san_code, san_paper
 │   │   ├── experiment/            #   san_zinc
 │   │   └── logger/                #   csv, wandb, none
-│   ├── data/
+│   ├── dataset/
 │   │   ├── base.py                # DatasetBundle, DatasetInfo, InputSpec (the contract)
 │   │   ├── datamodule.py          # SpectralDataModule (builder + operator + cache + loaders)
 │   │   ├── graph/                 # zinc.py, synthetic.py
@@ -210,7 +210,7 @@ spectralPEBenchmark/
 └── tests/                         # spectral, models, checkpoints, end-to-end training
 ```
 
-Generated at run time (all git-ignored): `data/` (downloaded datasets), `cache/`
+Generated at run time (all git-ignored): `dataset/` (downloaded datasets), `cache/`
 (spectra), `outputs/` (single runs), `multirun/` (sweeps).
 
 ### 3.4 Registry
@@ -244,7 +244,7 @@ Rules:
 
 ### 3.5 Data layer
 
-**The contract** (`data/base.py`). A dataset builder is a registered callable that
+**The contract** (`dataset/base.py`). A dataset builder is a registered callable that
 returns a `DatasetBundle`:
 
 ```python
@@ -284,10 +284,10 @@ and output head.
 
 | Name | Builder | Description |
 |---|---|---|
-| `zinc` | `data/graph/zinc.py` | ZINC 12k subset (10k/1k/1k), constrained-solubility regression, MAE. 28 atom types, bond types {1,2,3} (type 0 is reserved for SAN's fake edges). Downloaded by PyG on first use. |
-| `synthetic` | `data/graph/synthetic.py` | Tiny random graphs, target = edges/nodes. Seeded, no download. Used for smoke tests and debugging. |
+| `zinc` | `dataset/graph/zinc.py` | ZINC 12k subset (10k/1k/1k), constrained-solubility regression, MAE. 28 atom types, bond types {1,2,3} (type 0 is reserved for SAN's fake edges). Downloaded by PyG on first use. |
+| `synthetic` | `dataset/graph/synthetic.py` | Tiny random graphs, target = edges/nodes. Seeded, no download. Used for smoke tests and debugging. |
 
-**`SpectralDataModule`** (`data/datamodule.py`) is the `LightningDataModule` used by every
+**`SpectralDataModule`** (`dataset/datamodule.py`) is the `LightningDataModule` used by every
 run. It:
 
 1. builds the `DatasetBundle` **eagerly**, because the model factory needs
@@ -665,7 +665,7 @@ defaults:
 | `seed` | 41 | global seed (`L.seed_everything`, workers included) |
 | `task` | `null` | `null` uses `DatasetInfo.task` |
 | `paths.root` | `$SPEBENCH_ROOT` or the current directory | root for everything below |
-| `paths.data_dir` / `cache_dir` / `zoo_dir` | `<root>/data`, `/cache`, `/zoo` | |
+| `paths.dataset_dir` / `cache_dir` / `zoo_dir` | `<root>/dataset`, `/cache`, `/zoo` | |
 | `train.batch_size` | 32 | |
 | `train.num_workers` | 0 | DataLoader workers |
 | `train.max_epochs` | 1000 | |
@@ -788,7 +788,7 @@ spebench train experiment=san_zinc --cfg job --resolve  # with interpolations re
 spebench train --help                                  # groups, options and defaults
 ```
 
-Environment variable: `SPEBENCH_ROOT=/path` moves `data/`, `cache/`, `zoo/`,
+Environment variable: `SPEBENCH_ROOT=/path` moves `dataset/`, `cache/`, `zoo/`,
 `outputs/` and `multirun/` under that directory (useful on a cluster's scratch disk).
 
 ### `spebench precompute [overrides...]`
@@ -814,7 +814,7 @@ checkpoint.
 | `--ckpt` | `best` | `best`, `last`, or a path to a `.ckpt` |
 | `--split` | `test` | `val` or `test` |
 | `--accelerator` | `auto` | Lightning accelerator |
-| `--root` | `.` | project root holding `data/` and `cache/` |
+| `--root` | `.` | project root holding `dataset/` and `cache/` |
 
 ```bash
 spebench evaluate outputs/zinc/san-lpe_node/2026-11-26_13-14-55
@@ -927,8 +927,8 @@ config file. Run `spebench list` to check it was picked up.
 ### A dataset
 
 ```python
-# src/spebench/data/mesh/shrec.py
-from spebench.data.base import DatasetBundle, DatasetInfo, InputSpec
+# src/spebench/dataset/mesh/shrec.py
+from spebench.dataset.base import DatasetBundle, DatasetInfo, InputSpec
 from spebench.registry import register
 
 @register("dataset", "shrec11")
@@ -940,8 +940,8 @@ def build_shrec11(root: str, max_vertices: int = 1000) -> DatasetBundle:
     return DatasetBundle(train, val, test, info)
 ```
 
-Import it in `data/mesh/__init__.py`, then add `configs/dataset/shrec11.yaml`
-(`name: shrec11`, `root: ${paths.data_dir}`, ...). Put every preprocessing option that
+Import it in `dataset/mesh/__init__.py`, then add `configs/dataset/shrec11.yaml`
+(`name: shrec11`, `root: ${paths.dataset_dir}`, ...). Put every preprocessing option that
 changes the samples into `DatasetInfo.id`, because the id is part of the cache key.
 
 ### A PE encoder

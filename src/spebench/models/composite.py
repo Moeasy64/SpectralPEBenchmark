@@ -22,7 +22,7 @@ from torch_geometric.data import Batch
 from torch_geometric.nn import global_add_pool, global_max_pool, global_mean_pool
 
 from spebench import registry
-from spebench.data.base import DatasetInfo
+from spebench.dataset.base import DatasetInfo
 from spebench.models.encoders import EdgeEncoder, build_node_encoder
 
 READOUTS = {"sum": global_add_pool, "mean": global_mean_pool, "max": global_max_pool}

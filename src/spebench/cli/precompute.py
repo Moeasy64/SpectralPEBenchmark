@@ -7,7 +7,7 @@ import logging
 import hydra
 from omegaconf import DictConfig, OmegaConf
 
-from spebench.data.datamodule import SpectralDataModule
+from spebench.dataset.datamodule import SpectralDataModule
 
 log = logging.getLogger(__name__)
 

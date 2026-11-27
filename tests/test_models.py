@@ -4,7 +4,7 @@ import torch
 from torch_geometric.data import Batch, Data
 from torch_geometric.utils import to_dense_adj, to_dense_batch, to_undirected
 
-from spebench.data.base import DatasetInfo, InputSpec
+from spebench.dataset.base import DatasetInfo, InputSpec
 from spebench.models import build_model
 from spebench.models.backbones.san_transformer import MultiHeadAttentionLayer
 from spebench.pe.lpe import NodeLPE

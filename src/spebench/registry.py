@@ -95,7 +95,7 @@ def _ensure_loaded() -> None:
     if _LOADED:
         return
     _LOADED = True
-    import spebench.data
+    import spebench.dataset
     import spebench.models
     import spebench.pe
     import spebench.spectral

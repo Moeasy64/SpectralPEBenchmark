@@ -22,7 +22,7 @@ def main(argv: list[str]) -> None:
     ap.add_argument("--ckpt", default="best", help="best | last | path to a .ckpt")
     ap.add_argument("--split", default="test", choices=["val", "test"])
     ap.add_argument("--accelerator", default="auto")
-    ap.add_argument("--root", default=".", help="project root holding data/ and cache/")
+    ap.add_argument("--root", default=".", help="project root holding dataset/ and cache/")
     args = ap.parse_args(argv)
 
     cfg_path = args.run_dir / ".hydra" / "config.yaml"

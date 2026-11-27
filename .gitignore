@@ -6,14 +6,15 @@ __pycache__/
 .ruff_cache/
 .DS_Store
 
-# data, caches and run outputs
-data/
-cache/
-outputs/
-multirun/
-lightning_logs/
-wandb/
-zoo/weights/
+# data, caches and run outputs (anchored to the repo root with a leading "/",
+# so they never match source folders such as src/spebench/dataset/)
+/dataset/
+/cache/
+/outputs/
+/multirun/
+/lightning_logs/
+/wandb/
+/zoo/weights/
 
 # IDE settings
-.idea/
+/.idea/

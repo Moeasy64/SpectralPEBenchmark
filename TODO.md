@@ -33,7 +33,7 @@ port against the original:
 
 - [ ] Choose the 3D task(s) (to be provided): classification (SHREC'11, ModelNet meshes),
       segmentation (HumanSeg, COSEG), correspondence (FAUST).
-- [ ] Mesh dataset builders in `data/mesh/` (loading, decimation to a bounded vertex
+- [ ] Mesh dataset builders in `dataset/mesh/` (loading, decimation to a bounded vertex
       count, centering, `edge_index` from faces).
 - [ ] Scalable attention for N ≫ 100: chunked/sparse `san_transformer` (dense
       [B, N, N, d] does not fit for thousands of vertices).
