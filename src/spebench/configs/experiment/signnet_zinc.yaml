@@ -1,0 +1,33 @@
+# @package _global_
+# SignNet (Lim et al. 2023): phi = GIN on every eigenvector, rho = MLP, on ZINC.
+# Backbone, readout and optimizer = experiment=san_zinc; only the PE differs (sized to
+# about the LPE's parameter count), so results compare to SAN PE-for-PE.
+# fidelity=none: unit-norm eigenvectors (no SAN row normalization), no sign flipping.
+# Paper reference (Table 1, 'SignNet All'): 0.102 +- 0.005 MAE with the Sparse Transformer
+# backbone; that setup is: model.backbone.full_graph=false model.hidden_dim=64.
+defaults:
+  - override /dataset: zinc
+  - override /spectral: graph_sym
+  - override /pe: signnet
+  - override /model: san
+  - override /fidelity: none
+
+seed: 41
+spectral:
+  k: 37             # every eigenvector: ZINC graphs have <= 37 nodes ("SignNet All")
+pe:
+  dim: 16
+  phi_layers: 8
+  phi_hidden: 64
+  phi_out: 32
+  rho: sum
+  rho_layers: 3
+  rho_hidden: 64
+train:
+  batch_size: 32
+  max_epochs: 1000
+  lr: 7.0e-4
+  weight_decay: 0.0
+  lr_reduce_factor: 0.5
+  lr_patience: 25
+  min_lr: 1.0e-6

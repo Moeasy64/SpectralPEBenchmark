@@ -1,0 +1,36 @@
+# @package _global_
+# BasisNet (Lim et al. 2023): phi_d = 2-IGN on each eigenspace projector, rho = MLP, on ZINC.
+# Backbone, readout and optimizer = experiment=san_zinc; only the PE differs (sized to
+# about the LPE's parameter count), so results compare to SAN PE-for-PE.
+# fidelity=none: unit-norm eigenvectors (no SAN row normalization), no sign flipping.
+# The paper reports no BasisNet result on ZINC. k = 37 keeps every eigenspace complete
+# (with k = 8 / 16, k cuts one in 10 % / 6 % of the training graphs), so the PE is
+# exactly basis invariant; eigenspace dimensions go up to 9, those >= 4 share one IGN.
+defaults:
+  - override /dataset: zinc
+  - override /spectral: graph_sym
+  - override /pe: basisnet
+  - override /model: san
+  - override /fidelity: none
+
+seed: 41
+spectral:
+  k: 37             # every eigenvector: ZINC graphs have <= 37 nodes: complete eigenspaces
+pe:
+  dim: 16
+  ign_layers: 2
+  ign_hidden: 24
+  phi_layers: 2
+  phi_out: 32
+  max_multiplicity: 4
+  rho: sum
+  rho_layers: 3
+  rho_hidden: 64
+train:
+  batch_size: 32
+  max_epochs: 1000
+  lr: 7.0e-4
+  weight_decay: 0.0
+  lr_reduce_factor: 0.5
+  lr_patience: 25
+  min_lr: 1.0e-6

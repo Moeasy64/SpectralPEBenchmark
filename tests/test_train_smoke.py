@@ -84,6 +84,37 @@ def test_train_edge_lpe(tmp_path):
     assert blob["meta"]["pe"]["config"]["name"] == "lpe_edge"
 
 
+@pytest.mark.parametrize("pe", ["signnet", "basisnet"])
+@pytest.mark.parametrize("target, metric", [("regression", "test/mae"), ("node", "test/acc")])
+def test_train_signnet_basisnet(tmp_path, pe, target, metric):
+    res = run(_cfg(tmp_path, f"pe={pe}", "fidelity=none", f"dataset.target={target}"),
+              tmp_path / pe)
+    assert metric in res["test"]
+    blob = read_components(tmp_path / pe / "components.pt")
+    assert blob["meta"]["pe"]["config"]["name"] == pe
+
+
+def test_signnet_basisnet_presets_compose(tmp_path):
+    for pe in ("signnet", "basisnet"):
+        for ds in ("zinc", "molhiv", "pattern"):
+            cfg = _cfg(tmp_path, f"experiment={pe}_{ds}", dataset=None)
+            san = _cfg(tmp_path, f"experiment=san_{ds}", dataset=None)
+            assert cfg.pe.name == pe and cfg.dataset.name == ds and cfg.pe.k == cfg.spectral.k
+            assert cfg.meta.fidelity == "none" and cfg.spectral.eigvec_norm == "none"
+            assert cfg.model == san.model and cfg.train == san.train  # only the PE differs
+            assert "layers" not in cfg.pe and "heads" not in cfg.pe  # no LPE leftovers
+
+
+def test_preset_for_another_pe_gives_a_clear_error(tmp_path):
+    from omegaconf import OmegaConf
+
+    from spebench.registry import build
+
+    cfg = _cfg(tmp_path, "experiment=san_molhiv", "pe=signnet", dataset=None)
+    with pytest.raises(TypeError, match=r"does not take the option\(s\) \['heads', 'layers'\]"):
+        build("pe", OmegaConf.to_container(cfg.pe, resolve=True))
+
+
 def test_cli_multirun_sweep(tmp_path):
     """`spebench train -m ...` goes through Hydra's sweeper (regression: sweep.dir resolution)."""
     import os
