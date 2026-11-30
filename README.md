@@ -172,10 +172,10 @@ spectralPEBenchmark/
 │   │   ├── train.yaml             #   root config: defaults list, paths, train, trainer
 │   │   ├── dataset/               #   zinc, molhiv, pattern, cluster, synthetic
 │   │   ├── spectral/              #   graph_sym, graph_comb, mesh_cotan, mesh_robust, none
-│   │   ├── pe/                    #   lpe_node, lpe_edge, lappe, none
+│   │   ├── pe/                    #   lpe_node, lpe_edge, lappe, signnet, basisnet, none
 │   │   ├── model/                 #   san
 │   │   ├── fidelity/              #   none, san_code, san_paper
-│   │   ├── experiment/            #   san_zinc, san_molhiv, san_pattern
+│   │   ├── experiment/            #   {san,signnet,basisnet}_{zinc,molhiv,pattern}
 │   │   └── logger/                #   csv, wandb, none
 │   ├── dataset/
 │   │   ├── base.py                # DatasetBundle, DatasetInfo, InputSpec (the contract)
@@ -189,7 +189,8 @@ spectralPEBenchmark/
 │   │   └── cache.py               # SpectralDataset: on-disk spectral cache
 │   ├── pe/
 │   │   ├── base.py                # PEEncoder interface, random_sign_flip()
-│   │   └── lpe.py                 # NodeLPE, EdgeLPE (SAN), LapPE
+│   │   ├── lpe.py                 # NodeLPE, EdgeLPE (SAN), LapPE
+│   │   └── signnet.py             # SignNet, BasisNet (Lim et al. 2023)
 │   ├── models/
 │   │   ├── composite.py           # CompositeModel, build_model()
 │   │   ├── full_graph.py          # full_graph_pairs(): fake-edge pairs of the complete graph
@@ -480,6 +481,123 @@ spebench train experiment=san_pattern pe=lpe_edge pe.dim=16 pe.layers=3 pe.ff_di
 
 **`lappe`: Laplacian PE** (`LapPE`): a linear projection of the *k* eigenvectors (NaN → 0),
 with sign flipping on by default. This is the simplest baseline (GT, GraphGPS).
+
+**`signnet` / `basisnet`: SignNet and BasisNet** (`pe/signnet.py`; Lim et al., ICLR 2023).
+Node PEs that are invariant *by construction* to the eigenvector symmetries, instead of
+learning them from random sign flips:
+
+```
+SignNet   f(v_1..v_k) = rho( [ phi(v_i) + phi(-v_i) ]_i )        invariant to the sign of every v_i
+BasisNet  f(V_1..V_l) = rho( [ phi_{d_i}(V_i V_i^T) ]_i )         invariant to any basis of every eigenspace V_i
+```
+
+Both produce per-node, per-slot embeddings `[N, k, D]` (a slot is one eigenvector for
+SignNet, one eigenspace for BasisNet, in ascending eigenvalue order) and share the same
+`rho`. They read only the spectral fields and `edge_index`, so like every PE they combine
+with any dataset, backbone and domain.
+
+| | SignNet | BasisNet |
+|---|---|---|
+| `phi` | GIN on each eigenvector separately (`phi: gin`, paper's ZINC choice), run on v and −v in one pass (`[N, 2k, c]`); `phi: mlp` is elementwise, which makes `phi(v)+phi(−v)` a function of `|v|` (ablation only) | one 2-IGN per eigenspace dimension 1..`max_multiplicity` (larger ones share the last): `ign_layers` 2→2 layers (15 basis ops), one 2→1 layer (5 ops), then a node MLP |
+| Eigenspaces | not needed | grouped per graph from the eigenvalues: same space if `|λ_{i+1} − λ_i| ≤ tol·max(1, |λ_i|)` (`tol` 1e-5) |
+| Eigenvalues | `use_eigvals: true` feeds λ_i to `phi` next to each entry (paper eq. 6); off by default, as in the paper's ZINC runs | `use_eigvals: true` gives λ_i to the node MLP of `phi_d` |
+| Cost | O(N · 2k · width · layers) | O(Σ_g l_g · n_g² · `ign_hidden`) memory: molecules yes, large meshes no |
+
+`rho` (`rho: sum | concat`): `sum` is MLP(Σ_i slot_i), independent of *k* (the paper's
+"SignNet All" variant: all eigenvectors, best ZINC results). It does not know the order of
+the frequencies unless `use_eigvals`. `concat` is MLP over the `k · phi_out` concatenation
+(the paper's fixed-*k* variant). It keeps the order, but its weights are tied to *k*.
+
+Implementation notes:
+
+* **Masking.** Padded frequencies (graphs with fewer than *k* nodes) are zeroed after every
+  layer and **excluded from the BatchNorm statistics** (`masked_batch_norm`, tested equal
+  to `BatchNorm1d` on the valid entries, running statistics included). Without this, the
+  statistics would depend on how much padding a batch has.
+* **IGN with means.** The IGN uses means over the *n_g* valid nodes instead of sums, so
+  activations do not grow with graph size; it is still exactly permutation equivariant.
+* **Size chunking.** BasisNet builds the `n_g × n_g` projectors in chunks of graphs of
+  similar size, each padded only to its own largest graph. Padding every projector to the
+  batch maximum made MOLHIV (mostly ~25 atoms, up to 222) about 6× slower. This is exact,
+  because the IGN layers treat every eigenspace independently (tested).
+* **`sign_flip`** is accepted, so the fidelity presets compose, but it has no effect.
+
+Things to know before reading results:
+
+* **SignNet is not basis invariant.** On ZINC, 64.0 % of training graphs have an
+  eigenspace of dimension > 1 (up to 9). There, SignNet's output depends on the basis the
+  solver returned. This is the paper's motivation for BasisNet.
+  `tests/test_signnet.py` checks both claims: BasisNet is unchanged by a random rotation
+  of each eigenspace, and SignNet is changed by it.
+* **BasisNet is only invariant on complete eigenspaces.** If *k* cuts an eigenspace
+  (λ_k = λ_{k+1}), the truncated space is treated as a smaller eigenspace and invariance
+  fails on it. This cannot be detected from *k* eigenvalues. On ZINC it happens in 10.1 %
+  of training graphs with k = 8 and in 6.1 % with k = 16; with k ≥ 37 (all
+  eigenvectors) never. The ZINC presets use k = 37; the MOLHIV and PATTERN presets use
+  k = 16 and accept it.
+* **The grouping tolerance matters.** On ZINC's full spectra, 13,451 consecutive gaps are
+  < 1e-6 (true multiplicities), 12 lie in [1e-6, 1e-4) and 213 in [1e-4, 1e-3). `tol` =
+  1e-5 separates the first group cleanly. Near-degenerate eigenvalues are the
+  instability that SPE (Huang et al. 2024) addresses: BasisNet's hard grouping jumps when
+  a gap crosses `tol`.
+* **`fidelity=none`.** The SAN `row` normalization of eigenvectors is not part of
+  SignNet/BasisNet. Row normalization keeps sign and basis invariance, but `V_i V_i^T` is
+  then no longer a projector. The `signnet_*`/`basisnet_*` presets set `fidelity=none`.
+* **Unused IGNs.** In a batch without, e.g., a 4-dimensional eigenspace, `phi_4` gets no
+  gradient. That is harmless on one device; multi-GPU DDP would need
+  `find_unused_parameters=True`.
+
+Presets: `experiment={signnet,basisnet}_{zinc,molhiv,pattern}` are the `san_*` preset of
+the same dataset (backbone, readout, optimizer) with only the PE swapped and
+`fidelity=none`. The SAN presets themselves set LPE-only options on MOLHIV and PATTERN
+(`pe.layers`, `pe.heads`), so `experiment=san_molhiv pe=signnet` is refused with a message
+naming those options. On ZINC, where the preset sets no PE options, it works.
+
+| Preset | k | `rho` | PE params | Total | SAN preset total |
+|---|---|---|---|---|---|
+| `signnet_zinc` | 37 (all) | sum | 69,936 | 454,097 | 454,697 |
+| `basisnet_zinc` | 37 (all) | sum | 61,360 | 445,521 | 454,697 |
+| `signnet_molhiv` | 16 | concat | 44,640 | 553,153 | 714,817 |
+| `basisnet_molhiv` | 16 | concat | 41,680 | 550,193 | 714,817 |
+| `signnet_pattern` | 16 | concat | 44,640 | 358,854 | 520,518 |
+| `basisnet_pattern` | 16 | concat | 26,192 | 340,406 | 520,518 |
+
+Training speed (Apple M5, MPS, median train step over 40 to 60 real batches; epoch =
+steps × batches per epoch):
+
+| Dataset | SAN | SignNet | BasisNet |
+|---|---|---|---|
+| ZINC (313 batches) | 117 ms (~0.6 min/epoch) | 338 ms (~1.8 min) | 304 ms (~1.6 min) |
+| MOLHIV (515 batches) | 232 ms (~2.0 min) | 288 ms (~2.5 min) | 525 ms (~4.5 min) |
+| PATTERN (625 batches) | 377 ms (~3.9 min) | 459 ms (~4.8 min) | 585 ms (~6.1 min) |
+
+SignNet on ZINC is dominated by the 8-layer GIN over 2 × 37 slots per node. GIN
+aggregates with a sparse `A @ x`. Gathering `x[src]` instead materializes
+`[E, 2k, width]`, which on dense PATTERN graphs grew MPS memory to swapping on a
+16 GB Mac.
+
+On MOLHIV and PATTERN the totals are lower than SAN's. 206k of SAN's LPE parameters
+are its 2048-wide feed-forward (PyTorch's default, see `lpe_edge`). Matching that
+would mean inflating SignNet, so the presets do not.
+
+The only published reference is ZINC, SignNet, 'Sparse Transformer' backbone, all
+eigenvectors: 0.102 ± 0.005 MAE (paper Table 1). That backbone is SAN restricted to
+real edges:
+
+```bash
+spebench train experiment=signnet_zinc model.backbone.full_graph=false model.hidden_dim=64
+```
+
+The paper reports no BasisNet result on ZINC, MOLHIV or PATTERN, and no SignNet result on
+MOLHIV or PATTERN.
+
+```bash
+spebench train experiment=signnet_zinc
+spebench train -m experiment=signnet_zinc,basisnet_zinc seed=41,55,13,88
+spebench train experiment=basisnet_molhiv
+spebench train experiment=signnet_pattern pe.use_eigvals=true      # ablation
+spebench train dataset=zinc spectral.k=37 pe=signnet model=san     # by groups, no preset
+```
 
 **`none`**: no PE. Use it with `spectral=none` for a structure-only baseline.
 
@@ -1144,9 +1262,10 @@ Register it as `"task"`.
 | `tests/test_models.py` | dense and sparse SAN attention vs. an edge-by-edge reimplementation of the original DGL code; sparse = dense on a full model; edge LPE vs. a transcription of the original `SAN_EdgeLPE.forward` + `add_edge_laplace_feats` (incl. padded frequencies), its sign invariance, layout (full-width nodes, narrower edges), sparse = dense and batch independence with per-pair fake embeddings; `full_graph_pairs` (with excluded edges); predictions independent of batch composition; ZINC parameter count; LPE ignores padded frequencies; sign flipping only in training; `none`/`graph`/`batch` sign-flip modes; multi-categorical encoders (incl. graphs without edges) |
 | `tests/test_tasks.py` | SBM weighted loss and `accuracy_SBM` vs. literal copies of the SAN / benchmarking-gnns code; batch-averaged accuracy; MOLHIV BCE = SAN's sigmoid + `BCELoss`, ROC-AUC = `sklearn.roc_auc_score` (the OGB evaluator) |
 | `tests/test_checkpoints.py` | export/load round-trip; refusal (and opt-in override) on an `eigvec_norm` mismatch; SAN DGL converter (node and edge LPE) on a state dict with the original key names; zoo `add`/`resolve`/`todo` |
+| `tests/test_signnet.py` | eigenspace grouping (C_6); SignNet sign invariance (sum/concat); BasisNet invariance to random rotations of each eigenspace (C_8) and SignNet *not*; permutation equivariance; batch independence and padding; masked BN = `BatchNorm1d` on valid entries (incl. running stats) and padding-independent in training; 2-IGN layers equivariant and padding-safe; size chunking exact |
 | `tests/test_train_smoke.py` | full Hydra → train → test → export on `synthetic`, for regression, binary graph classification and SBM node classification; reloading a frozen PE leaves its weights unchanged; all experiment and fidelity presets compose correctly (incl. the per-dataset `san_code` sign flip); CLI multirun |
 
-The tests need no network access and no GPU (37 tests).
+The tests need no network access and no GPU.
 
 ---
 
@@ -1156,10 +1275,11 @@ The tests need no network access and no GPU (37 tests).
 |---|---|
 | Graph pipeline, ZINC, SAN node-LPE, LapPE | working, tested |
 | Mesh spectral operators (`mesh_lbo` cotan / robust) | working, tested; **no mesh datasets yet** |
-| SAN edge LPE | to do |
+| SAN edge LPE | working, tested; no full runs yet |
 | Dense attention on large meshes | O(B·n²·d) memory, needs a chunked or sparse variant |
 | Original SAN weights | not published; reference run postponed (`TODO.md`) |
-| Other PEs (SignNet, BasisNet, PEG, SPE, Specformer, MagLap, GPSE, NAPE, RWSE) | to do |
+| SignNet, BasisNet | working, tested; presets for ZINC / MOLHIV / PATTERN; no full runs yet |
+| Other PEs (PEG, SPE, Specformer, MagLap, GPSE, NAPE, RWSE) | to do |
 | Results aggregation across seeds, dashboard | to do |
 
 See `TODO.md` for the detailed list.

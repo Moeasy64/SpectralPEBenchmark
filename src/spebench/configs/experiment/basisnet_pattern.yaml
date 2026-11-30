@@ -1,0 +1,44 @@
+# @package _global_
+# BasisNet (Lim et al. 2023): phi_d = 2-IGN on each eigenspace projector, rho = MLP, on PATTERN.
+# Backbone, readout and optimizer = experiment=san_pattern; only the PE differs, so results compare
+# to SAN PE-for-PE. The PE is smaller than SAN's LPE here: the LPE's 206k parameters are mostly
+# its 2048-wide feed-forward (a PyTorch default), so this preset has fewer parameters overall.
+# fidelity=none: unit-norm eigenvectors (no SAN row normalization), no sign flipping.
+# No reference number. One 2->2 IGN layer only: n_g^2 tensors per eigenspace at n <= 188.
+# With k = 16 < n the last eigenspace of a graph can be cut by k.
+defaults:
+  - override /dataset: pattern
+  - override /spectral: graph_sym
+  - override /pe: basisnet
+  - override /model: san
+  - override /fidelity: none
+
+seed: 41
+spectral:
+  k: 16             # PATTERN graphs have 44-188 nodes: fixed k, concat rho
+pe:
+  dim: 16
+  ign_layers: 1
+  ign_hidden: 16
+  phi_layers: 2
+  phi_out: 16
+  max_multiplicity: 4
+  rho: concat
+  rho_layers: 2
+  rho_hidden: 64
+model:
+  hidden_dim: 80   # GT_hidden_dim = GT_out_dim
+  readout: mean    # unused for node-level tasks
+  backbone:
+    layers: 4
+    heads: 10
+    gamma: 1.0e-2
+    dropout: 0.0
+train:
+  batch_size: 16
+  max_epochs: 1000
+  lr: 5.0e-4
+  weight_decay: 0.0
+  lr_reduce_factor: 0.5
+  lr_patience: 10
+  min_lr: 1.0e-6

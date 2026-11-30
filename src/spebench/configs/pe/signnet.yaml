@@ -1,0 +1,20 @@
+# SignNet (Lim et al. 2023): rho([phi(v_i) + phi(-v_i)]_i), sign invariant by construction.
+# phi = GIN run on every eigenvector separately (the graph's own edges), rho = MLP.
+# Works with any spectral operator, dataset and backbone. Prefer fidelity=none: the SAN
+# presets' row normalization of the eigenvectors is not part of SignNet.
+name: signnet
+k: ${spectral.k}
+dim: 16             # PE output size (concatenated to the node embedding: hidden_dim - dim left)
+phi: gin            # gin | mlp (elementwise: equivalent to an |v| feature, ablation only)
+phi_layers: 4
+phi_hidden: 64
+phi_out: 16
+rho: sum            # sum: MLP(sum_i ...), any k ("SignNet All") | concat: MLP over k*phi_out
+rho_layers: 2
+rho_hidden: 64
+use_eigvals: false  # also feed lambda_i to phi (paper eq. 6); off in the paper's ZINC runs
+batch_norm: true
+sign_flip: false    # no effect: sign invariant
+pretrained: null
+freeze: false
+pretrained_strict: true

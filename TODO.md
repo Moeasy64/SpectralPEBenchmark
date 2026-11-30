@@ -39,6 +39,22 @@ port against the original:
       `san_cluster` preset from `configs/CLUSTER/optimized`.
 - [ ] MOLPCBA (multi-task average precision) if needed later.
 
+## SignNet / BasisNet
+
+- [x] `pe=signnet`, `pe=basisnet` (Lim et al. 2023), presets `{signnet,basisnet}_{zinc,molhiv,pattern}`
+      = the SAN preset with only the PE swapped; invariance, equivariance and masking tests.
+- [ ] Full runs (4 seeds) on the lab GPU; ZINC reference: SignNet All + Sparse Transformer
+      0.102 +- 0.005 (`model.backbone.full_graph=false model.hidden_dim=64`).
+- [ ] Ablations: `rho=sum|concat`, `use_eigvals`, k (8 / 16 / all), `phi=mlp` (= |v|),
+      BasisNet `ign_layers` 0 vs 2, `max_multiplicity`.
+- [ ] MOLHIV / PATTERN with k = 16 cut eigenspaces for BasisNet: measure how often
+      (as done for ZINC: 10.1 % at k = 8, 6.1 % at k = 16) and decide whether to raise k.
+- [ ] Other backbones from the paper (GatedGCN, PNA, GINE) to compare with Table 1 directly.
+- [ ] Meshes: BasisNet's O(n^2) projectors do not scale to thousands of vertices; SignNet
+      does (linear in N).
+- [ ] Decouple the san_* presets from LPE options (move `pe.dim/layers/heads` into per-dataset
+      PE configs) so `experiment=san_molhiv pe=<any>` composes.
+
 ## Meshes
 
 - [ ] 3D datasets: probably **ShapeNetPart** and **SURREAL** to start with; the precise

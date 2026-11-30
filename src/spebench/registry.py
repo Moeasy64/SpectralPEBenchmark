@@ -67,7 +67,31 @@ def build(kind: str, cfg: Mapping[str, Any] | None, **extra: Any) -> Any:
         return None
     kwargs = {k: v for k, v in cfg.items() if k not in RESERVED_KEYS}
     kwargs.update(extra)
-    return get(kind, cfg["name"])(**kwargs)
+    target = get(kind, cfg["name"])
+    _check_kwargs(kind, cfg["name"], target, kwargs)
+    return target(**kwargs)
+
+
+def _check_kwargs(kind: str, name: str, target: Any, kwargs: dict[str, Any]) -> None:
+    """Fail with a readable message when a config carries options the component does not
+    take, typically left over from a preset written for another component (e.g.
+    ``experiment=san_zinc pe=signnet``: the preset sets the LPE-only ``pe.layers``)."""
+    import inspect
+
+    try:
+        params = inspect.signature(target).parameters
+    except (TypeError, ValueError):
+        return
+    if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return
+    unknown = sorted(set(kwargs) - set(params))
+    if unknown:
+        raise TypeError(
+            f"{kind} {name!r} does not take the option(s) {unknown}. They probably come from "
+            f"an experiment preset written for another {kind} (e.g. the san_* presets set "
+            f"LPE options): use a preset made for {name!r} (see `spebench list`), or select "
+            f"the groups directly (dataset=... {kind}={name} model=...) without that preset."
+        )
 
 
 def available(kind: str | None = None) -> dict[str, list[str]]:
